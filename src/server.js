@@ -254,6 +254,9 @@ function ladeAlleRouten() {
   // NEU am 14.11.2026: Nora fuer Geschaefte (Etappe 1, Baustein N0)
   // Nicht kritisch - faellt Nora aus, laeuft Kiara weiter.
   ladeRoute('nora', '/api/nora');
+  // NEU am 03.12.2026: Garantie-Akte und Nachfassen (Kiara Stufe 3, K1)
+  // Nicht kritisch - faellt sie aus, laeuft die Suche weiter.
+  ladeRoute('kaeufe', '/api/kaeufe');
 
   ladeRoute('rueckmeldung', '/api');
 }

@@ -32,6 +32,7 @@ const faktenpruefung = require('../services/faktenpruefung');
 const produktWissen = require('../services/wissenService');
 const konsens = require('../services/konsens');
 const kostenbremse = require('../services/kostenbremse');
+const laender = require('../services/laender');
 
 // Basis-URL dieses Servers - die Klick-Links muessen absolut sein,
 // weil das Frontend auf einer anderen Domain liegt.
@@ -694,6 +695,13 @@ const sendMessage = async (req, res) => {
       return res.status(400).json({ error: 'Nachricht fehlt' });
     }
 
+    // ---------- Land (International I2/I3, 3.12.2026) ----------
+    // Nur ein Land aus dem Laender-Paket, das freigeschaltet ist.
+    // Alles andere - auch was ein Angreifer in req.body.land schreibt -
+    // wird zur Schweiz. Solange nur die Schweiz live ist, aendert
+    // sich fuer niemanden etwas.
+    const land = laender.ausAnfrage(req);
+
     // ---------- Erst zusammenfuehren, DANN auswerten ----------
     // Antwortet jemand auf eine Rueckfrage, steht in "message" nur die
     // Antwort ("Zum Sport"). Budget und Produkt stecken in der Nachricht
@@ -790,7 +798,7 @@ const sendMessage = async (req, res) => {
       });
     }
 
-    const cacheSchluessel = cache.schluesselBauen(begriff, budget, 'CH');
+    const cacheSchluessel = cache.schluesselBauen(begriff, budget, land);
 
     // Eigener Schluessel fuer die Bewertung, mit Fingerabdruck der
     // Regeln. Aenderst du den Prompt, ist der alte Cache automatisch
@@ -899,7 +907,7 @@ const sendMessage = async (req, res) => {
         // Nur die Google-Suche bekommt den gekuerzten Begriff.
         // Claude bekommt weiter die volle Nachricht, sonst geht der Zweck verloren.
         const ergebnis = await sucheMitWiederholung(begriff, {
-          land: 'CH',
+          land,
           anzahl: 20,
           maxPreis: budget || null
         });
@@ -916,10 +924,15 @@ const sendMessage = async (req, res) => {
 
           // Preise mitschreiben - kostet keinen zusaetzlichen Aufruf.
           // Laeuft nebenher, die Antwort wartet nicht darauf.
-          preisVerlauf
-            .schreiben(gefunden)
-            .then((n) => n && console.log(`[preise] ${n} Preise mitgeschrieben`))
-            .catch(() => {});
+          // Vorerst nur Schweiz: Preisalarm und Preisverlauf rechnen in
+          // Franken. Andere Laender kommen mit eigener Waehrung dazu
+          // (International I5/I6).
+          if (land === 'CH') {
+            preisVerlauf
+              .schreiben(gefunden)
+              .then((n) => n && console.log(`[preise] ${n} Preise mitgeschrieben`))
+              .catch(() => {});
+          }
         } else {
           sucheFehler = ergebnis.error || 'unbekannt';
           if (ergebnis.keinInternet) keineVerbindung = true;
@@ -936,7 +949,7 @@ const sendMessage = async (req, res) => {
             try {
               bezahlteSuchen += 1;
               const zweiter = await serpApiService.searchProducts(kurz, {
-                land: 'CH',
+                land,
                 anzahl: 40,
                 maxPreis: budget || null
               });
@@ -1321,7 +1334,7 @@ const sendMessage = async (req, res) => {
         // Vollstaendige Anfrage: Produkt UND Antwort auf die Rueckfrage.
         query: vollstaendig,
         produkte: mitId,
-        kontext: { land: 'CH', budget, waehrung: 'CHF' },
+        kontext: { land, budget, waehrung: laender.waehrung(land) },
         stufe: bewertungsStufe
       });
 

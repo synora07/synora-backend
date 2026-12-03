@@ -7,6 +7,7 @@
 
 const axios = require('axios');
 const { isBlacklisted } = require('./shopDatabasePart3');
+const laender = require('./laender');
 
 // ==========================================
 // KONFIGURATION
@@ -112,17 +113,14 @@ function buildSearchParams(query, options, apiKey) {
     num: Math.min(anzahl, 40)
   };
   
-  // Land anpassen
-  if (land === 'DE') {
-    params.gl = 'de';
-    params.location = 'Germany';
-  } else if (land === 'AT') {
-    params.gl = 'at';
-    params.location = 'Austria';
-  } else {
-    params.gl = 'ch';
-    params.location = 'Switzerland';
-  }
+  // Land anpassen - aus dem Laender-Paket (International I1, 3.12.2026).
+  // CH, DE und AT bekommen genau die Werte wie vorher. Unbekanntes
+  // Land = Schweiz, wie vorher. Ob ein Land fuer KUNDEN erlaubt ist,
+  // entscheidet nicht diese Datei, sondern laender.ausAnfrage().
+  const suche = laender.suchParameter(land);
+  params.gl = suche.gl;
+  params.hl = suche.hl;
+  params.location = suche.location;
   
   // Preisfilter
   if (minPreis) params.min_price = minPreis;
@@ -560,6 +558,7 @@ async function checkCredits() {
 
 module.exports = {
   searchProducts,
+  buildSearchParams, // fuer scripts/laenderProbe.js
   getProductDetails,
   comparePrices,
   findSimilarProducts,
