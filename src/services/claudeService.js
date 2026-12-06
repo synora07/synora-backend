@@ -13,6 +13,7 @@
 
 const axios = require('axios');
 const crypto = require('crypto');
+const kiaraAuswahl = require('./kiaraAuswahl');
 
 // ==========================================
 // KONFIGURATION
@@ -27,7 +28,8 @@ const MODELL_STARK = process.env.CLAUDE_MODEL_STARK || 'claude-haiku-4-5-2025100
 const CLAUDE_CONFIG = {
   apiUrl: 'https://api.anthropic.com/v1/messages',
   model: MODELL_SCHNELL,
-  maxTokens: 2048,
+  // Kiara 2.0: bis zu 7 Empfehlungen brauchen mehr Platz
+  maxTokens: 3000,
   timeout: 30000,
   maxRetries: 2
 };
@@ -36,6 +38,9 @@ const CLAUDE_CONFIG = {
 // Vor dem Launch gegen https://docs.claude.com/en/docs/about-claude/pricing pruefen.
 const PREISE_PRO_MTOK = {
   'claude-haiku-4-5-20251001': { input: 1.0, output: 5.0 },
+  // Geprueft am 06.12.2026 auf platform.claude.com (Modellseite Sonnet 5.5)
+  'claude-sonnet-5-5': { input: 2.0, output: 10.0 },
+  'claude-opus-5-5': { input: 4.0, output: 20.0 },
   standard: { input: 3.0, output: 15.0 }
 };
 
@@ -223,7 +228,7 @@ U) SHOP-STUFE ENTSCHEIDET BEI GLEICHWERTIGKEIT.
    Rueckgabe und Garantie sind bei Stufe 1 gesichert, bei Stufe 6
    nicht.
    Gibt es in der Liste ueberhaupt ein Produkt mit Stufe 1 oder 2,
-   das den Zweck erfuellt, MUSS mindestens eine deiner drei
+   das den Zweck erfuellt, MUSS mindestens eine deiner ersten drei
    Empfehlungen von dort kommen.
    Ein Produkt mit Stufe 6 gehoert nur auf Platz 1, wenn kein
    Produkt mit Stufe 1 oder 2 den Zweck erfuellt - und dann sagst
@@ -232,6 +237,32 @@ U) SHOP-STUFE ENTSCHEIDET BEI GLEICHWERTIGKEIT.
 G) GUENSTIGER PRUEFEN.
    Pruefe ausdruecklich, ob die guenstigere Variante fuer den
    genannten Zweck reicht, und begruende deine Antwort darauf.
+
+V) TESTURTEIL.
+   Steht bei einem Produkt eine Zeile TESTURTEIL, haben unabhaengige
+   Tests dieses Modell empfohlen - mit Quelle. Erfuellt es Zweck und
+   Budget, gehoert es nach vorn. Du darfst das Testurteil als Grund
+   nennen, aber nur so, wie es dasteht, und mit der genannten Quelle
+   ("laut rtings.com"). Erfinde keine Testnote, keinen Testsieger und
+   keine Quelle. Steht keine TESTURTEIL-Zeile da, sagst du nichts
+   ueber Tests.
+
+W) BIS ZU SIEBEN EMPFEHLUNGEN.
+   Gib bis zu 7 Empfehlungen in deiner Rangfolge zurueck.
+   Platz 1 bis 3 AUSFUEHRLICH: 2 bis 3 "gruende", 1 bis 2 "nachteile",
+   "fuerWen" (fuer wen es passt) und "nichtFuer" (fuer wen es NICHT
+   passt - ein konkreter Satz, kein Fuellsatz).
+   Platz 4 bis 7 KURZ: genau 1 Grund und 1 Nachteil, ohne fuerWen und
+   ohne nichtFuer.
+   Nimm nur Produkte, die Zweck und Budget erfuellen. Lieber 4 gute
+   als 7 mit Lueckenfuellern. Jedes Produkt nur einmal.
+   Platz 2 und 3 sind echte Alternativen zu Platz 1: wenn die Liste
+   es hergibt, eine guenstigere und eine mit mehr Leistung.
+
+X) ENTSCHEIDUNGSHILFE.
+   In "entscheidungshilfe" stehen hoechstens drei kurze Saetze nach
+   dem Muster "Nimm p_03, wenn ...". Sie helfen, zwischen Platz 1 bis
+   3 zu waehlen. Nur mit Gruenden, die du oben belegt hast.
 
 ANTWORTFORMAT:
 Antworte AUSSCHLIESSLICH mit diesem JSON. Kein Text davor, keiner danach,
@@ -244,9 +275,18 @@ keine Markdown-Zeichen.
       "gruende": ["Bezug auf Zweck oder Budget", "zweiter Grund"],
       "nachteile": ["konkreter Nachteil"],
       "fuerWen": "Fuer wen passt es",
+      "nichtFuer": "Fuer wen passt es nicht",
       "synoraScore": 85
+    },
+    {
+      "rang": 4,
+      "produkt_id": "p_07",
+      "gruende": ["ein Grund"],
+      "nachteile": ["ein Nachteil"],
+      "synoraScore": 72
     }
   ],
+  "entscheidungshilfe": "Nimm p_03, wenn ... Nimm p_05, wenn ...",
   "zusammenfassung": "Ein bis zwei Saetze an den Nutzer",
   "warnung": null,
   "alternativVorschlag": null
@@ -305,6 +345,7 @@ async function getProductRecommendation(params) {
       success: true,
       empfehlungen,
       zusammenfassung: parsed.zusammenfassung || '',
+      entscheidungshilfe: typeof parsed.entscheidungshilfe === 'string' ? parsed.entscheidungshilfe : '',
       warnung: parsed.warnung || null,
       alternativVorschlag: parsed.alternativVorschlag || null,
       verworfen: (parsed.empfehlungen || []).length - empfehlungen.length,
@@ -371,6 +412,10 @@ function buildUserPrompt(query, produkte, personalisierung, kontext) {
     // Jetzt steht der Verdacht in den Daten, bevor das Modell urteilt.
     // Gleiches Vorgehen wie bei SHOP-STUFE: der Code entscheidet, das
     // Modell formuliert.
+    // ---------- Testurteil (Kiara 2.0) ----------
+    // Nur was die Kandidaten-Recherche mit echter Quelle belegt hat.
+    prompt += kiaraAuswahl.testurteilZeile(p);
+
     if (p.preisVerdacht) {
       prompt += `   PREIS-VERDACHT: ja - dieses Angebot liegt weit unter allen anderen\n`;
       prompt += `   Empfiehl es nicht wegen des Preises. Der niedrige Preis ist hier\n`;
@@ -433,7 +478,7 @@ function buildUserPrompt(query, produkte, personalisierung, kontext) {
     }
   }
 
-  prompt += `\nGib maximal 3 Empfehlungen zurueck, als reines JSON.`;
+  prompt += `\nGib bis zu 7 Empfehlungen zurueck (Regel W), als reines JSON.`;
   return prompt;
 }
 

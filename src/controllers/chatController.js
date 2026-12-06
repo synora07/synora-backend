@@ -33,6 +33,10 @@ const produktWissen = require('../services/wissenService');
 const konsens = require('../services/konsens');
 const kostenbremse = require('../services/kostenbremse');
 const laender = require('../services/laender');
+// Kiara 2.0 (06.12.2026): Kandidaten-Recherche, Testurteil, 7 Produkte
+const kandidatenRecherche = require('../services/kandidaten');
+const rechercheDienste = require('../services/rechercheDienste');
+const kiaraAuswahl = require('../services/kiaraAuswahl');
 
 // Basis-URL dieses Servers - die Klick-Links muessen absolut sein,
 // weil das Frontend auf einer anderen Domain liegt.
@@ -587,6 +591,12 @@ function baueProdukt(quelle, extras = {}) {
     whyItFits: toList(extras.whyItFits, 3),
     nachteile: toList(extras.nachteile, 2),
     fuerWen: toText(extras.fuerWen, ''),
+    // Kiara 2.0: "passt nicht, wenn", Testurteil mit Quelle, Rolle.
+    // Rolle und kompakt setzt kiaraAuswahl.rollenSetzen() am Schluss.
+    nichtFuer: toText(extras.nichtFuer, ''),
+    testurteil: extras.testurteil || null,
+    rolle: null,
+    kompakt: false,
     bewertetVonKi: !!extras.bewertetVonKi,
     badges: extras.score >= 85 ? ['TOP'] : []
   };
@@ -822,6 +832,53 @@ const sendMessage = async (req, res) => {
     // spaetere Fehlermeldung miteinander.
     const sucheId = crypto.randomBytes(8).toString('base64url');
 
+    // ---------- Kandidaten-Recherche (Kiara 2.0, 06.12.2026) ----------
+    // Laeuft GLEICHZEITIG mit der Google-Suche: Perplexity sucht, welche
+    // Modelle unabhaengige Tests fuer diesen Bedarf empfehlen (mit echter
+    // Quelle). Die Google-Treffer werden spaeter nachgereicht
+    // (trefferFreigeben), dann sucht kandidaten.js nur die fehlenden
+    // Modelle in der Schweiz nach (hoechstens 3).
+    // Schalter: KANDIDATEN_AKTIV=true in Railway. Ohne Schalter, im
+    // Abspiel-Modus, bei gesperrter Kostenbremse oder wenn die Recherche
+    // ausfaellt: alles wie bisher.
+    const abspielAktiv = typeof cache.abspielen === 'function' && cache.abspielen();
+    let rechercheLauf = null;
+    let trefferFreigeben = () => {};
+    let rechercheAbgebrochen = false;
+    const rechercheStarten = () => {
+      if (rechercheLauf || abspielAktiv || !rechercheDienste.aktiv(land)) return;
+      const treffer = new Promise((ok) => {
+        trefferFreigeben = ok;
+        // Sicherung: kommt die Suche nie bis zum Einbau (Fehler, frueher
+        // Ausstieg), gibt die Recherche nach 45 s auf - ohne Nachsuche.
+        const uhr = setTimeout(() => { rechercheAbgebrochen = true; ok([]); }, 45000);
+        if (uhr.unref) uhr.unref();
+      });
+      rechercheLauf = kandidatenRecherche.finden(
+        {
+          produkt: begriff,
+          kategorie: shopKategorien.kategorieErkennen(vollstaendig) || null,
+          budget: { min: null, max: budget || null },
+          muss: [],
+          fuerWen: null,
+          zweck: null
+        },
+        vollstaendig,
+        {
+          recherche: rechercheDienste.recherche,
+          suche: (b) => (rechercheAbgebrochen ? Promise.resolve({ produkte: [] }) : rechercheDienste.suche(b)),
+          vorhandene: treffer,
+          maxNachsuchen: 3,
+          zeitlimitMs: 12000,
+          sucheZeitlimitMs: 8000,
+          log: (z) => console.log(z)
+        }
+      ).catch((e) => {
+        console.warn('[kandidaten] ausgefallen:', e && e.message);
+        return null;
+      });
+    };
+
     // --------------------------------------
     // STUFE 2: Produkte beschaffen
     // --------------------------------------
@@ -834,6 +891,9 @@ const sendMessage = async (req, res) => {
     if (Array.isArray(gecachteProdukte) && gecachteProdukte.length) {
       gefunden = gecachteProdukte;
       produkteAusCache = true;
+      // Produkte aus dem Cache kosten nichts; die Recherche hat ihren
+      // eigenen Cache (7 Tage je Bedarf) und ist dann meist auch gratis.
+      rechercheStarten();
     } else {
       // ---------- Kostenbremse ----------
       // ERST HIER, nicht frueher. Eine Rueckfrage kostet nichts, und
@@ -895,6 +955,10 @@ const sendMessage = async (req, res) => {
           isLoggedIn: !!req.istEingeloggt
         });
       }
+
+      // Kostenbremse hat freigegeben - erst jetzt darf die bezahlte
+      // Recherche starten, gleichzeitig mit der Google-Suche.
+      rechercheStarten();
 
       // Jede bezahlte Abfrage wird hier hochgezaehlt - auch die, die
       // nichts findet. Eine erfolglose Suche kostet genauso viel.
@@ -994,6 +1058,26 @@ const sendMessage = async (req, res) => {
         }
       } catch (e) {
         console.error('[kosten] Nachbuchen fehlgeschlagen:', e.message);
+      }
+    }
+
+    // ---------- Kandidaten-Recherche einbauen (Kiara 2.0) ----------
+    // VOR allen Filtern: nachgesuchte Angebote laufen durch dieselbe
+    // Budget-Wand, Shop-Bewertung und Faktenpruefung wie alle anderen.
+    if (rechercheLauf) {
+      trefferFreigeben(gefunden);
+      const recherche = await rechercheLauf;
+      if (recherche) {
+        const eingebaut = kiaraAuswahl.einbauen(gefunden, recherche);
+        gefunden = eingebaut.liste;
+        console.log(`[kandidaten] ${eingebaut.markiert} Treffer mit Testurteil, ${eingebaut.neu} nachgesucht dazu`);
+        // KOSTEN: Recherche (ca. 0.5 Rp) und hoechstens 3 Nachsuchen
+        // (je ca. 1.2 Rp) stecken im Preis je Suche (KOSTEN_GUENSTIG /
+        // KOSTEN_QUALITAET in Railway). nachbuchen() wuerde jede Nachsuche
+        // zum vollen Suchpreis buchen - zehnmal zu viel, der Tagesdeckel
+        // waere nach wenigen Dutzend Suchen zu.
+        const extra = recherche.verbrauch && Number.isFinite(recherche.verbrauch.suchen) ? recherche.verbrauch.suchen : 0;
+        if (extra > 0) console.log(`[kosten] Recherche: ${extra} Nachsuche(n) bei SerpApi`);
       }
     }
 
@@ -1156,7 +1240,13 @@ const sendMessage = async (req, res) => {
       const preisAlt = typeof bisher.priceValue === 'number' ? bisher.priceValue : Infinity;
 
       const besser = stufeNeu < stufeAlt || (stufeNeu === stufeAlt && preisNeu < preisAlt);
-      if (besser) nachProdukt.set(schluessel, p);
+      // Das Testurteil geht beim Zusammenfassen nicht verloren (Kiara 2.0)
+      if (besser) {
+        kiaraAuswahl.uebertragen(bisher, p);
+        nachProdukt.set(schluessel, p);
+      } else {
+        kiaraAuswahl.uebertragen(p, bisher);
+      }
     }
 
     const ohneDoppelte = [...nachProdukt.values()];
@@ -1164,7 +1254,9 @@ const sendMessage = async (req, res) => {
       console.log(`[auswahl] ${geprueft.length - ohneDoppelte.length} doppelte Produkte zusammengefasst`);
     }
 
-    const kandidaten = kandidatenWaehlen(ohneDoppelte, budget, 12);
+    // Kiara 2.0: Produkte mit Testurteil kommen sicher in die Auswahl
+    // (hoechstens 6). Ohne Recherche genau wie bisher.
+    const kandidaten = kiaraAuswahl.mitVorrang(ohneDoppelte, kandidatenWaehlen, budget, 12);
 
     protokoll.treffer({
       gesamt: gefunden.length,
@@ -1237,6 +1329,13 @@ const sendMessage = async (req, res) => {
       console.warn('[wissen] nicht verfuegbar:', e.message);
     }
 
+    // ---------- Testurteil als Beleg (Kiara 2.0) ----------
+    // Was die Recherche mit Quelle belegt hat, darf das Modell sagen -
+    // die Faktenpruefung liest diesen Text als Beleg mit.
+    for (const p of mitId) {
+      if (p.testurteil) p.testurteilText = kiaraAuswahl.testurteilZeile(p);
+    }
+
     // ---------- Preisverdacht (angebaut 09.11.2026) ----------
     // Bis hierher konnte ein Faelschungsverdacht nur entstehen, wenn
     // zu dem Produkt schon eine gespeicherte Preisspanne vorlag. Bei
@@ -1301,6 +1400,7 @@ const sendMessage = async (req, res) => {
           gruende: e.gruende,
           nachteile: e.nachteile,
           fuerWen: e.fuerWen,
+          nichtFuer: e.nichtFuer,
           synoraScore: e.synoraScore
         });
       }
@@ -1311,6 +1411,7 @@ const sendMessage = async (req, res) => {
           success: true,
           empfehlungen: umgesetzt,
           zusammenfassung: gecachteBewertung.zusammenfassung,
+          entscheidungshilfe: gecachteBewertung.entscheidungshilfe || '',
           warnung: gecachteBewertung.warnung || null,
           metrics: { kosten: 0, ausCache: true }
         };
@@ -1382,6 +1483,7 @@ const sendMessage = async (req, res) => {
               gruende: e.gruende,
               nachteile: e.nachteile,
               fuerWen: e.fuerWen,
+              nichtFuer: e.nichtFuer,
               synoraScore: e.synoraScore
             };
           })
@@ -1393,6 +1495,7 @@ const sendMessage = async (req, res) => {
             bewertungSchluesselGenau,
             {
               zusammenfassung: bewertung.zusammenfassung,
+              entscheidungshilfe: bewertung.entscheidungshilfe || '',
               warnung: bewertung.warnung || null,
               empfehlungen: zuSpeichern
             },
@@ -1419,9 +1522,15 @@ const sendMessage = async (req, res) => {
       }
 
       for (const emp of bewertung.empfehlungen) {
+        // Kiara 2.0: bis zu 7 Empfehlungen, die ersten 3 ausfuehrlich
+        if (produkte.length >= kiaraAuswahl.MAX_EMPFEHLUNGEN) break;
+        const ausfuehrlich = produkte.length < kiaraAuswahl.AUSFUEHRLICH;
         // Nachschlagen statt suchen - das ist der eigentliche Fix
         const quelle = nachId.get(emp.produkt_id);
         if (!quelle) continue;
+        // Dasselbe Produkt nie zweimal - bei 7 Plaetzen wiederholt sich
+        // ein Modell eher einmal.
+        if (quellen.includes(quelle)) continue;
 
         quellen.push(quelle);
         // ---------- Faktenpruefung ----------
@@ -1432,11 +1541,33 @@ const sendMessage = async (req, res) => {
         // die Zusammenfassung - darum standen "Guenstiger als p_02"
         // und "teurer als p_03" in den Begruendungen.
         const vorteilePruefung = faktenpruefung.saetzePruefen(
-          toList(emp.gruende, 3).map((t) => cleanText(idsErsetzen(t, nachId))).filter(Boolean), quelle
+          toList(emp.gruende, ausfuehrlich ? 3 : 1).map((t) => cleanText(idsErsetzen(t, nachId))).filter(Boolean), quelle
         );
         const nachteilePruefung = faktenpruefung.saetzePruefen(
-          toList(emp.nachteile, 2).map((t) => cleanText(idsErsetzen(t, nachId))).filter(Boolean), quelle
+          toList(emp.nachteile, ausfuehrlich ? 2 : 1).map((t) => cleanText(idsErsetzen(t, nachId))).filter(Boolean), quelle
         );
+        // "Passt nicht, wenn ..." - nur bei den ersten drei, ebenso geprueft
+        let nichtFuer = '';
+        if (ausfuehrlich && emp.nichtFuer) {
+          const nichtFuerPruefung = faktenpruefung.saetzePruefen(
+            [cleanText(idsErsetzen(toText(emp.nichtFuer, ''), nachId))].filter(Boolean), quelle
+          );
+          for (const e of nichtFuerPruefung.entfernt) {
+            gestrichen.push({ produkt: quelle.id, grund: e.grund, satz: e.satz });
+          }
+          nichtFuer = nichtFuerPruefung.behalten[0] || '';
+        }
+        // "Passt fuer ..." wird jetzt angezeigt - also auch geprueft
+        let fuerWenGeprueft = '';
+        if (ausfuehrlich && emp.fuerWen) {
+          const fuerWenPruefung = faktenpruefung.saetzePruefen(
+            [cleanText(idsErsetzen(toText(emp.fuerWen, ''), nachId))].filter(Boolean), quelle
+          );
+          for (const e of fuerWenPruefung.entfernt) {
+            gestrichen.push({ produkt: quelle.id, grund: e.grund, satz: e.satz });
+          }
+          fuerWenGeprueft = fuerWenPruefung.behalten[0] || '';
+        }
 
         for (const e of [...vorteilePruefung.entfernt, ...nachteilePruefung.entfernt]) {
           console.warn(`[fakten] gestrichen bei ${quelle.id}: ${e.grund}`);
@@ -1475,7 +1606,9 @@ const sendMessage = async (req, res) => {
             reason: toList(emp.gruende, 1)[0] || '',
             whyItFits: vorteilePruefung.behalten,
             nachteile: nachteileFertig,
-            fuerWen: emp.fuerWen,
+            fuerWen: fuerWenGeprueft,
+            nichtFuer,
+            testurteil: kiaraAuswahl.testurteilFuerAnzeige(quelle.testurteil),
             bewertetVonKi: true
           })
         );
@@ -1562,6 +1695,11 @@ const sendMessage = async (req, res) => {
       }
     }
 
+    // ---------- Rollen (Kiara 2.0) ----------
+    // Auf der FERTIGEN Reihenfolge: Platz 1 "Beste Wahl", Platz 2 und 3
+    // nach Preis, ab Platz 4 kompakt.
+    kiaraAuswahl.rollenSetzen(produkte);
+
     // ---------- Wurde erfuellt, was der Nutzer wollte? ----------
     // Der Fragenblock liefert klare Angaben: "Over-Ear", "wasserfest".
     // Wird das nicht erfuellt, muss SYNORA das sagen - nicht
@@ -1603,6 +1741,19 @@ const sendMessage = async (req, res) => {
       if (zPruefung.text) antwortText = zPruefung.text;
     }
 
+    // ---------- Entscheidungshilfe (Kiara 2.0) ----------
+    // "Nimm X, wenn ..." - hilft zwischen Platz 1 bis 3. Gleiche
+    // Pruefung wie die Zusammenfassung.
+    let entscheidungshilfe = '';
+    if (bewertung && bewertung.success && bewertung.entscheidungshilfe && quellen.length > 1) {
+      const roh = cleanText(idsErsetzen(String(bewertung.entscheidungshilfe), nachId));
+      const ePruefung = faktenpruefung.zusammenfassungPruefen(roh, quellen);
+      for (const e of ePruefung.entfernt) {
+        gestrichen.push({ produkt: null, grund: e.grund, satz: e.satz });
+      }
+      entscheidungshilfe = String(ePruefung.text || '').slice(0, 600);
+    }
+
     if (gestrichen.length) {
       console.warn(`[fakten] ${gestrichen.length} Aussagen entfernt`);
     }
@@ -1621,6 +1772,7 @@ const sendMessage = async (req, res) => {
     res.json({
       response: antwortText,
       products: produkte,
+      entscheidungshilfe: entscheidungshilfe || null,
       budget: budget || null,
       sucheId,
       ausgeschlossen: abgelehnt.length,

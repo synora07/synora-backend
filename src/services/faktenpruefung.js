@@ -45,7 +45,9 @@ function produktText(p) {
       p.title,
       p.name,
       Array.isArray(p.extensions) ? p.extensions.join(' ') : '',
-      p.wissenText || ''
+      p.wissenText || '',
+      // Kiara 2.0: Testurteil aus der Kandidaten-Recherche, mit Quelle
+      p.testurteilText || ''
     ]
       .filter(Boolean)
       .join(' ')
@@ -224,6 +226,10 @@ function pruefeShop(satz, p) {
 
   const shopImSatz = genannt[1].toLowerCase();
   const kern = shopImSatz.replace(/\.(ch|de|com|fr|at)$/, '');
+
+  // Kiara 2.0: Eine Testquelle ("laut rtings.com", "laut test.de") ist
+  // kein Shop. Erlaubt nur, wenn genau diese Quelle im Testurteil steht.
+  if (p.testurteilText && String(p.testurteilText).toLowerCase().includes(shopImSatz)) return null;
 
   if (eigener.includes(kern)) return null;          // passt
   if (kern.length < 4) return null;                 // zu kurz, zu unsicher

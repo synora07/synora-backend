@@ -55,6 +55,12 @@ async function searchProducts(query, options = {}) {
     
     // Ergebnisse verarbeiten
     const products = processSearchResults(response);
+    // Welche Ergebnis-Bloecke Google geliefert hat (nur Anzahl, fuer die
+    // Fehlersuche, z.B. im Kandidaten-Live-Test). Aendert keine Treffer.
+    const rohFelder = {};
+    for (const feld of ['shopping_results', 'inline_shopping_results', 'categorized_shopping_results']) {
+      if (Array.isArray(response[feld])) rohFelder[feld] = response[feld].length;
+    }
     
     // Blacklist filtern
     const filteredProducts = filterBlacklistedShops(products);
@@ -68,6 +74,7 @@ async function searchProducts(query, options = {}) {
       total: filteredProducts.length,
       gefiltert: products.length - filteredProducts.length,
       produkte: filteredProducts,
+      rohFelder,
       searchInfo: {
         engine: 'google_shopping',
         land: params.gl,
@@ -182,40 +189,60 @@ async function callSerpAPI(params, retryCount = 0) {
 /**
  * Suchergebnisse verarbeiten
  */
+function alsProdukt(item) {
+  const product = {
+    id: item.product_id || generateId(),
+    title: item.title || '',
+    name: item.title || '',
+    price: extractPrice(item.price || item.extracted_price),
+    priceValue: item.extracted_price || parsePrice(item.price),
+    currency: extractCurrency(item.price),
+    source: item.source || '',
+    shop: item.source || '',
+    link: item.link || '',
+    productLink: item.product_link || item.link || '',
+    thumbnail: item.thumbnail || '',
+    rating: item.rating || null,
+    reviews: item.reviews || null,
+    delivery: item.delivery || null,
+    badge: item.badge || null, // z.B. "Bestseller"
+    extensions: item.extensions || [],
+    position: item.position || 0,
+    immersive_product_page_token: item.immersive_product_page_token || null,
+    product_id: item.product_id || null
+  };
+  // Zusätzliche Infos extrahieren
+  if (item.extensions) {
+    product.eigenschaften = item.extensions;
+  }
+  return product;
+}
+
 function processSearchResults(response) {
   const results = [];
   
   // Shopping Results
   if (response.shopping_results && Array.isArray(response.shopping_results)) {
     for (const item of response.shopping_results) {
-      const product = {
-        id: item.product_id || generateId(),
-        title: item.title || '',
-        name: item.title || '',
-        price: extractPrice(item.price || item.extracted_price),
-        priceValue: item.extracted_price || parsePrice(item.price),
-        currency: extractCurrency(item.price),
-        source: item.source || '',
-        shop: item.source || '',
-        link: item.link || '',
-        productLink: item.product_link || item.link || '',
-        thumbnail: item.thumbnail || '',
-        rating: item.rating || null,
-        reviews: item.reviews || null,
-        delivery: item.delivery || null,
-        badge: item.badge || null, // z.B. "Bestseller"
-        extensions: item.extensions || [],
-        position: item.position || 0,
-        immersive_product_page_token: item.immersive_product_page_token || null,
-        product_id: item.product_id || null
-      };
-      
-      // Zusätzliche Infos extrahieren
-      if (item.extensions) {
-        product.eigenschaften = item.extensions;
+      results.push(alsProdukt(item));
+    }
+  }
+
+  // Neues Google-Layout: Bei genauen Modellnamen kommen die Treffer
+  // manchmal NUR in Gruppen (categorized_shopping_results[].shopping_results).
+  // Nur als Rueckfall, wenn es keine normalen Treffer gibt - so aendert
+  // sich bei allen Suchen, die heute schon Treffer haben, nichts.
+  if (!results.length && Array.isArray(response.categorized_shopping_results)) {
+    const gesehen = new Set();
+    for (const gruppe of response.categorized_shopping_results) {
+      const liste = gruppe && Array.isArray(gruppe.shopping_results) ? gruppe.shopping_results : [];
+      for (const item of liste) {
+        if (!item || !item.title) continue;
+        const schluessel = item.product_id || `${item.title}|${item.source}|${item.price}`;
+        if (gesehen.has(schluessel)) continue;
+        gesehen.add(schluessel);
+        results.push(alsProdukt(item));
       }
-      
-      results.push(product);
     }
   }
   

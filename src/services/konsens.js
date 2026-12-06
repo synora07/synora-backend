@@ -80,7 +80,8 @@ async function vonOpenAi(userPrompt, modell = OPENAI_MODELL_SCHNELL) {
     OPENAI_URL,
     {
       model: modell,
-      max_tokens: 1500,
+      // Kiara 2.0: bis zu 7 Empfehlungen
+      max_tokens: 3000,
       temperature: 0.3,
       messages: [
         { role: 'system', content: claudeService.SYSTEM_PROMPT },
@@ -105,6 +106,7 @@ async function vonOpenAi(userPrompt, modell = OPENAI_MODELL_SCHNELL) {
     success: !!(gedeutet.empfehlungen && gedeutet.empfehlungen.length),
     empfehlungen: gedeutet.empfehlungen || [],
     zusammenfassung: gedeutet.zusammenfassung || '',
+    entscheidungshilfe: typeof gedeutet.entscheidungshilfe === 'string' ? gedeutet.entscheidungshilfe : '',
     metrics: { kosten: kostenOpenAi(antwort.data?.usage), dauerMs: Date.now() - start }
   };
 }
