@@ -30,9 +30,42 @@ const CLAUDE_CONFIG = {
   model: MODELL_SCHNELL,
   // Kiara 2.0: bis zu 7 Empfehlungen brauchen mehr Platz
   maxTokens: 3000,
+  // Neue Modelle (siehe unten): etwas mehr Platz, falls sie ausfuehrlicher antworten
+  maxTokensNeu: 4000,
   timeout: 30000,
   maxRetries: 2
 };
+
+/**
+ * Neue Modelle: Claude 4.6 und spaeter, alle 5er (Sonnet 5.5, Opus 5.5),
+ * Fable und Mythos. Laut Anthropic-Doku (Stand Dez. 2026) gilt fuer sie:
+ *   - KEIN Prefill: endet die Anfrage mit einer Assistenten-Nachricht
+ *     ("{"), kommt Fehler 400.
+ *   - kein temperature/top_p/top_k (Fehler 400).
+ *   - Denken ist von selbst an. "disabled" gibt Fehler 400; ohne
+ *     Werkzeuge schaltet thinking:{type:'between_tools'} es aus.
+ *   - Die Antwort kann mit einem "thinking"-Block beginnen: Text immer
+ *     nach Typ lesen, nie content[0].text.
+ * Alte Modelle (Haiku 4.5 und frueher) laufen GENAU wie bisher.
+ */
+function istNeuesModell(modell) {
+  const m = String(modell || '').toLowerCase();
+  if (/fable|mythos/.test(m)) return true;
+  const t = m.match(/claude-(?:opus|sonnet|haiku)-(\d+)(?:-(\d{1,2})(?!\d))?/);
+  if (!t) return false;
+  const haupt = Number(t[1]);
+  const neben = t[2] ? Number(t[2]) : 0;
+  return haupt > 4 || (haupt === 4 && neben >= 6);
+}
+
+/** Text einer Antwort - nur Text-Bloecke, egal an welcher Stelle. */
+function antwortText(response) {
+  const bloecke = (response && Array.isArray(response.content)) ? response.content : [];
+  return bloecke
+    .filter((b) => b && (b.type === 'text' || b.type === undefined) && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('');
+}
 
 // Preise in USD pro 1 Mio Token.
 // Vor dem Launch gegen https://docs.claude.com/en/docs/about-claude/pricing pruefen.
@@ -328,7 +361,10 @@ async function getProductRecommendation(params) {
     const userPrompt = buildUserPrompt(query, produkte, personalisierung, kontext);
 
     const response = await callClaudeAPI(apiKey, userPrompt, modell);
-    const parsed = parseClaudeResponse(response);
+    if (response && response.stop_reason === 'max_tokens') {
+      console.warn(`[claude] Antwort abgeschnitten (max_tokens) bei ${modell}`);
+    }
+    const parsed = parseClaudeResponse(response, { prefill: !istNeuesModell(modell) });
 
     // Erfundene IDs verwerfen - Regel A wird hier durchgesetzt,
     // nicht nur erhofft.
@@ -486,27 +522,40 @@ function buildUserPrompt(query, produkte, personalisierung, kontext) {
 // API-AUFRUF
 // ==========================================
 
+function anfrageKoerper(modell, userPrompt) {
+  const m = modell || CLAUDE_CONFIG.model;
+  const neu = istNeuesModell(m);
+  const koerper = {
+    model: m,
+    max_tokens: neu ? CLAUDE_CONFIG.maxTokensNeu : CLAUDE_CONFIG.maxTokens,
+    // Prompt-Caching: der feste Regeltext wird nur einmal bezahlt
+    system: [
+      {
+        type: 'text',
+        text: SYSTEM_PROMPT,
+        cache_control: { type: 'ephemeral' }
+      }
+    ],
+    messages: neu
+      ? [{ role: 'user', content: userPrompt }]
+      : [
+        { role: 'user', content: userPrompt },
+        // Vorgabe der ersten Zeichen: erzwingt JSON statt Einleitungssatz.
+        // Nur bei alten Modellen - neue lehnen das mit Fehler 400 ab.
+        { role: 'assistant', content: '{' }
+      ]
+  };
+  // Neue Modelle denken sonst bei jeder Anfrage (kostet Zeit und Geld).
+  // Ohne Werkzeuge heisst "between_tools": kein Denken.
+  if (neu) koerper.thinking = { type: 'between_tools' };
+  return koerper;
+}
+
 async function callClaudeAPI(apiKey, userPrompt, modell, retryCount = 0) {
   try {
     const response = await axios.post(
       CLAUDE_CONFIG.apiUrl,
-      {
-        model: modell || CLAUDE_CONFIG.model,
-        max_tokens: CLAUDE_CONFIG.maxTokens,
-        // Prompt-Caching: der feste Regeltext wird nur einmal bezahlt
-        system: [
-          {
-            type: 'text',
-            text: SYSTEM_PROMPT,
-            cache_control: { type: 'ephemeral' }
-          }
-        ],
-        messages: [
-          { role: 'user', content: userPrompt },
-          // Vorgabe der ersten Zeichen: erzwingt JSON statt Einleitungssatz
-          { role: 'assistant', content: '{' }
-        ]
-      },
+      anfrageKoerper(modell, userPrompt),
       {
         headers: {
           'Content-Type': 'application/json',
@@ -552,33 +601,43 @@ async function callClaudeAPI(apiKey, userPrompt, modell, retryCount = 0) {
 // ANTWORT PARSEN
 // ==========================================
 
-function parseClaudeResponse(response) {
+/**
+ * @param {object} response   Antwort der API ({ content: [...] })
+ * @param {{prefill?: boolean}} [opt]
+ *        prefill true  = die Anfrage gab "{" vor (alte Modelle): die erste
+ *                        Klammer fehlt in der Antwort.
+ *        prefill false = keine Vorgabe (neue Modelle): die Antwort kann
+ *                        einen Satz oder ```json davor haben.
+ *        nicht gesetzt = beides versuchen (so wie bisher nutzbar, z. B.
+ *                        vom Konsens fuer die OpenAI-Antwort).
+ */
+function parseClaudeResponse(response, opt = {}) {
   const leer = { empfehlungen: [], zusammenfassung: '' };
 
   try {
-    let text = (response.content && response.content[0] && response.content[0].text) || '';
-    if (!text) return leer;
-
-    // Die Antwort beginnt wegen der Vorgabe ohne die erste Klammer
-    if (!text.trimStart().startsWith('{')) {
-      text = '{' + text;
-    }
+    const roh = antwortText(response);
+    if (!roh) return leer;
 
     // Markdown-Zaeune entfernen, falls das Modell sie doch setzt
-    text = text.replace(/```json/gi, '').replace(/```/g, '').trim();
+    const text = roh.replace(/```json/gi, '').replace(/```/g, '').trim();
+    const ohneKlammer = !text.startsWith('{');
 
-    try {
-      return JSON.parse(text);
-    } catch (e) {
-      // Zweiter Versuch: von der ersten bis zur letzten Klammer
-      const von = text.indexOf('{');
-      const bis = text.lastIndexOf('}');
-      if (von !== -1 && bis > von) {
-        return JSON.parse(text.slice(von, bis + 1));
-      }
-      console.warn('[claude] Antwort enthaelt kein gueltiges JSON');
-      return leer;
+    const versuche = [];
+    if (opt.prefill === true && ohneKlammer) versuche.push('{' + text);
+    versuche.push(text);
+    const von = text.indexOf('{');
+    const bis = text.lastIndexOf('}');
+    if (von !== -1 && bis > von) versuche.push(text.slice(von, bis + 1));
+    if (opt.prefill !== false && ohneKlammer) versuche.push('{' + text);
+
+    for (const v of versuche) {
+      try {
+        const daten = JSON.parse(v);
+        if (daten && typeof daten === 'object' && !Array.isArray(daten)) return daten;
+      } catch (_) { /* naechster Versuch */ }
     }
+    console.warn('[claude] Antwort enthaelt kein gueltiges JSON');
+    return leer;
   } catch (error) {
     console.error('[claude] Parse-Fehler:', error.message);
     return leer;
@@ -625,11 +684,9 @@ async function healthCheck() {
 
     await axios.post(
       CLAUDE_CONFIG.apiUrl,
-      {
-        model: CLAUDE_CONFIG.model,
-        max_tokens: 10,
-        messages: [{ role: 'user', content: 'Hi' }]
-      },
+      istNeuesModell(CLAUDE_CONFIG.model)
+        ? { model: CLAUDE_CONFIG.model, max_tokens: 16, thinking: { type: 'between_tools' }, messages: [{ role: 'user', content: 'Hi' }] }
+        : { model: CLAUDE_CONFIG.model, max_tokens: 10, messages: [{ role: 'user', content: 'Hi' }] },
       {
         headers: {
           'Content-Type': 'application/json',
@@ -654,6 +711,9 @@ module.exports = {
   SYSTEM_PROMPT,
   buildUserPrompt,
   parseClaudeResponse,
+  istNeuesModell,
+  anfrageKoerper,
+  antwortText,
   getProductRecommendation,
   healthCheck,
   CLAUDE_CONFIG,
