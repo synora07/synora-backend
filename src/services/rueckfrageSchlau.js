@@ -232,9 +232,14 @@ async function modellRufen(auftrag, inhalt) {
       }
     );
 
-    const text =
-      (antwort && antwort.data && antwort.data.content && antwort.data.content[0] &&
-        antwort.data.content[0].text) || '';
+    // Kiara-Fix K2: nach Block-Typ lesen. Neue Modelle (5er-Reihe)
+    // schicken zuerst einen Denk-Block ohne "text" - vorher fiel die
+    // schlaue Rueckfrage dann still aus.
+    const bloecke = (antwort && antwort.data && Array.isArray(antwort.data.content)) ? antwort.data.content : [];
+    const text = bloecke
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n');
     const anfang = text.indexOf('{');
     const ende = text.lastIndexOf('}');
     if (anfang === -1 || ende <= anfang) return null;

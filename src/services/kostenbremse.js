@@ -125,12 +125,35 @@ const LLM_PREIS = {
 // 0 ist hier erlaubt und heisst "IP-Limit aus".
 const GAST_PRO_IP = zahl('GAST_SUCHEN_PRO_IP', 3, 0);
 
+// ============================================
+// Zusatz-Abfragen einzeln buchen (Kiara-Fix K3)
+// ============================================
+// Gemessen am 17.12.2026 (Kiara-Testlauf): eine neue Frage loest 6
+// SerpApi-Abfragen aus (1 Suche, 2 Nachsuchen der Testrecherche,
+// 3 Produktdetails) und 4 Perplexity-Anfragen (3 Produktwissen,
+// 1 Testrecherche). Gebucht wurden CHF 0.04, gekostet hat sie rund
+// CHF 0.11. Der Tagesdeckel von CHF 25 hielt damit erst bei rund
+// CHF 70 echten Kosten.
+//
+// Jetzt bucht jede Zusatz-Abfrage ihren Stueckpreis dort, wo sie
+// passiert (einzelBuchen). Der Suchpreis oben (KOSTEN_GUENSTIG /
+// KOSTEN_QUALITAET) deckt weiter die Hauptsuche plus Claude und
+// ChatGPT.
+//
+//   KOSTEN_SERP_ABFRAGE=0.014        Franken je SerpApi-Abfrage
+//   KOSTEN_PERPLEXITY_ABFRAGE=0.006  Franken je Perplexity-Anfrage
+const STUECKPREIS = {
+  serp: zahl('KOSTEN_SERP_ABFRAGE', 0.014, MINI),
+  perplexity: zahl('KOSTEN_PERPLEXITY_ABFRAGE', 0.006, MINI)
+};
+
 // Damit im Log steht, womit wirklich gerechnet wird - und nicht,
 // was in der .env zu stehen scheint.
 console.log(
   `[kosten] Deckel: Tag CHF ${GRENZE_TAG} | Monat CHF ${GRENZE_MONAT} | Notfall CHF ${GRENZE_NOTFALL} | ` +
   `Preise: guenstig ${PREIS.guenstig} / qualitaet ${PREIS.qualitaet} | ` +
-  `nur Modelle: ${LLM_PREIS.guenstig} / ${LLM_PREIS.qualitaet} | Gast pro IP: ${GAST_PRO_IP || 'aus'}`
+  `nur Modelle: ${LLM_PREIS.guenstig} / ${LLM_PREIS.qualitaet} | ` +
+  `Zusatz: SerpApi ${STUECKPREIS.serp} / Perplexity ${STUECKPREIS.perplexity} | Gast pro IP: ${GAST_PRO_IP || 'aus'}`
 );
 
 // ============================================
@@ -602,6 +625,25 @@ async function rueckstandNachtragen(M) {
 }
 
 // ============================================
+// EINZELN BUCHEN (Kiara-Fix K3)
+// ============================================
+// Eine Zusatz-Abfrage, die schon passiert ist: Produktdetails,
+// Nachsuche, Perplexity. Das Geld ist ausgegeben - darum wird hier
+// nicht gesperrt, nur gezaehlt. Wirft nie: eine fehlgeschlagene
+// Buchung darf keine Suche abbrechen.
+async function einzelBuchen(art, anzahl = 1) {
+  try {
+    const preis = STUECKPREIS[art];
+    const n = Number.isFinite(anzahl) && anzahl > 0 ? Math.min(Math.round(anzahl), 10) : 0;
+    if (!preis || !n) return { gebucht: false, nichts: true };
+    return await nachbuchen({ istPremium: false, echteKosten: preis * n });
+  } catch (e) {
+    console.error('[kosten] Einzelbuchung fehlgeschlagen:', e.message);
+    return { gebucht: false };
+  }
+}
+
+// ============================================
 // NACHBUCHEN
 // ============================================
 // Fuer jede Abfrage, die ueber die eine hinausgeht, die darfSuchen
@@ -707,6 +749,8 @@ async function bewertungBuchen({ istPremium = false } = {}) {
 module.exports = {
   darfSuchen,
   nachbuchen,
+  einzelBuchen,      // Kiara-Fix K3
+  STUECKPREIS,       // Kiara-Fix K3
   bewertungBuchen,
   stand,
   bericht,

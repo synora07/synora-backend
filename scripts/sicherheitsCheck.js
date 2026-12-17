@@ -103,6 +103,22 @@ const ALLGEMEIN = /['"`]?\b([A-Z_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWORT|PWD)[A-
 // nicht die ganze Zeile.
 const PLATZHALTER = /^(?:dein|your|my)?[-_ ]?(?:schluessel|key|token|secret)?$|xxx+|^<[^>]+>$|\.\.\.|example|placeholder|changeme|^\s*$/i;
 
+// Kiara-Fix K5: Beispiel-Zugangsdaten in einem MongoDB-Link
+// ("mongodb+srv://user:password@cluster..." in der README) sind kein
+// Fund. Geprueft wird nur das Passwort zwischen ":" und "@".
+const MONGO_PLATZHALTER = /^(?:password|passwort|pass|pw|pwd|secret|<[^>]*>|\*+|x+|\.\.\.|dein[-_\w]*|your[-_\w]*|changeme)$/i;
+function mongoNurBeispiel(zeile) {
+  const m = zeile.match(/mongodb(?:\+srv)?:\/\/[^:\s'"]+:([^@\s'"]+)@/);
+  return !!(m && MONGO_PLATZHALTER.test(m[1]));
+}
+
+// Kiara-Fix K5: Ein Wert mit Leerzeichen zwischen Woertern ist ein
+// Text fuer Menschen ("TOKEN_FEHLT: 'Nicht eingeloggt'" in auth.js),
+// kein Schluessel. Schluessel haben keine Leerzeichen.
+function istSatz(wert) {
+  return /[A-Za-z\u00c0-\u00ff]{2,}\s+[A-Za-z\u00c0-\u00ff]{2,}/.test(String(wert));
+}
+
 function schluesselSuchen(dateien) {
   const funde = [];
 
@@ -134,13 +150,14 @@ function schluesselSuchen(dateien) {
         // Platzhalter, egal was sonst auf der Zeile steht.
         for (const m of SCHLUESSEL_MUSTER) {
           if (m.regex.test(zeile)) {
+            if (m.name === 'MongoDB mit Passwort' && mongoNurBeispiel(zeile)) return;
             funde.push({ datei: relativ(datei), zeile: i + 1, was: m.name, istEnv });
             return;
           }
         }
 
         const a = zeile.match(ALLGEMEIN);
-        if (a && !PLATZHALTER.test(a[2])) {
+        if (a && !PLATZHALTER.test(a[2]) && !istSatz(a[2])) {
           funde.push({ datei: relativ(datei), zeile: i + 1, was: a[1], istEnv });
         }
       } catch (e) {
@@ -214,9 +231,27 @@ function erreichbare(start) {
     // Backtick mit aufgenommen: require(`./src/services/x`) wurde
     // frueher nicht erkannt, und die Datei dahinter erschien als
     // "ruft niemand auf" - inklusive perplexityService.js selbst.
-    const muster = /(?:require\(\s*|from\s+)['"`](\.[^'"`${}]+)['"`]/g;
+    const muster = /(?:require\(\s*|from\s+)['"`](\.[^'"`]+)['"`]/g;
     let treffer;
     while ((treffer = muster.exec(inhalt))) {
+      // Kiara-Fix K5: dynamische requires. In server.js steht
+      //     const route = require(`./routes/${name}`);
+      // Der alte Abschnitt hat solche Pfade uebersprungen und damit
+      // JEDE Route als "ruft niemand auf" gemeldet - auch chat.js,
+      // chatController.js und auth.js (Testlauf 17.12.: 150 Dateien).
+      // Jetzt zaehlt bei ${...} jede .js-Datei im Ordner als erreicht,
+      // so wie in toteDateien.js. Lieber eine tote Datei uebersehen
+      // als eine lebendige zum Loeschen vorschlagen.
+      if (treffer[1].includes('${')) {
+        const ordner = path.resolve(path.dirname(datei), treffer[1].slice(0, treffer[1].indexOf('${')));
+        let namen = [];
+        try { namen = fs.readdirSync(ordner); } catch (_) { namen = []; }
+        for (const n of namen) {
+          const voll = path.join(ordner, n);
+          if (/\.js$/.test(n) && !gesehen.has(voll)) warteschlange.push(voll);
+        }
+        continue;
+      }
       const ziel = aufloesen(datei, treffer[1]);
       if (ziel && !gesehen.has(ziel)) warteschlange.push(ziel);
     }

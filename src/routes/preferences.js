@@ -20,7 +20,8 @@ router.get('/', requireAuth, async (req, res, next) => {
         favoriteBrands: [],
         budgetLevel: 'mittel',
         categories: []
-      }
+      },
+      festwerte: true   // Kiara-Fix K5: noch nichts aus der Datenbank
     });
   } catch (error) {
     next(error);
@@ -32,10 +33,13 @@ router.get('/', requireAuth, async (req, res, next) => {
 // ============================================
 router.post('/', requireAuth, async (req, res, next) => {
   try {
-    const { preferences } = req.body;
-    // TODO: in UserPreferences speichern - aktuell geht nichts in die Datenbank
-    console.log('[preferences] Speichern angefragt von', req.user.email);
-    res.json({ success: true, message: 'Gespeichert' });
+    // Kiara-Fix K5: vorher "Gespeichert", obwohl nichts gespeichert
+    // wurde. Das Frontend nutzt diese Route heute nicht.
+    res.status(501).json({
+      success: false,
+      error: 'Vorlieben speichern gibt es noch nicht.',
+      nochNichtVerfuegbar: true
+    });
   } catch (error) {
     next(error);
   }

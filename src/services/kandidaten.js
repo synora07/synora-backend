@@ -231,15 +231,26 @@ function modellTeileVon(modell, marke) {
   return woerter(ohneKlammern).map(kompakt).filter((t) => t && t !== marke && !GENERISCH.has(t));
 }
 
-/** Suchbegriff fuer die Nachsuche: Marke + die Woerter mit Kennzeichen. */
+/**
+ * Suchbegriff fuer die Nachsuche: Marke + Modellbezeichnung.
+ *
+ * Kiara-Fix K3: Vorher blieben nur die Woerter MIT Kennzeichen stehen.
+ * Aus "JBL Tune 770NC" wurde "JBL 770NC" - der Serienname fehlte, und
+ * aus "Galaxy S24 Ultra" wurde "Samsung S24" (ein anderes Geraet).
+ * Jetzt bleibt die ganze Bezeichnung, ohne Klammern, ohne doppelte
+ * Marke und ohne Beschreibungswoerter (GENERISCH). Gibt es gar kein
+ * Kennzeichen, bleibt es wie bisher beim Namen.
+ */
 function suchbegriffFuer(k) {
   const marke = kompakt(k.hersteller);
   const ohneKlammern = String(k.modell || '').replace(/\([^)]*\)/g, ' ');
-  const mitKennzeichen = ohneKlammern.split(/\s+/).filter((w) => {
-    const teile = woerter(w).map(kompakt).filter((t) => t && t !== marke);
-    return teile.some(istKennzeichen);
-  });
-  return mitKennzeichen.length ? `${k.hersteller} ${mitKennzeichen.join(' ')}` : k.name;
+  const roh = ohneKlammern.split(/\s+/).filter(Boolean);
+  const behalten = roh.filter((w) => {
+    const teile = woerter(w).map(kompakt).filter(Boolean);
+    return teile.length && !teile.every((t) => t === marke || GENERISCH.has(t));
+  }).slice(0, 5);
+  const mitKennzeichen = behalten.some((w) => woerter(w).map(kompakt).some(istKennzeichen));
+  return mitKennzeichen ? `${k.hersteller} ${behalten.join(' ')}` : k.name;
 }
 
 function passt(titel, kandidat, erlaubt = new Set(), nurName = false) {

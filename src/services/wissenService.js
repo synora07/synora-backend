@@ -97,6 +97,13 @@ function merkmalErkennen(text) {
   return 'merkmal';
 }
 
+// Kiara-Fix K3: jede Zusatz-Abfrage bucht ihren Stueckpreis bei der
+// Kostenbremse. Erst beim Aufruf geladen (keine Kreis-Abhaengigkeit),
+// und eine fehlgeschlagene Buchung stoppt nie die Suche.
+async function kostenBuchen(art) {
+  try { await require('./kostenbremse').einzelBuchen(art); } catch (_) { /* nur zaehlen */ }
+}
+
 async function vonSerpapi(name, kategorie, produkt) {
   const token =
     (produkt && (produkt.immersive_product_page_token || produkt.immersiveToken || produkt.produktToken)) || null;
@@ -119,6 +126,7 @@ async function vonSerpapi(name, kategorie, produkt) {
     },
     timeout: 20000
   });
+  await kostenBuchen('serp');
 
   const pr = (antwort.data && antwort.data.product_results) || null;
   if (!pr) return null;

@@ -16,7 +16,25 @@ const router = express.Router();
 
 const FehlerLog = require('../models/FehlerLog');
 const ProduktKlick = require('../models/ProduktKlick');
-const { optionalAuth } = require('../middleware/auth');
+const { optionalAuth, requireAuth } = require('../middleware/auth');
+
+// ============================================
+// NUR FUER DICH (Kiara-Fix K5)
+// ============================================
+// /statistik und /shop/:name waren ohne Anmeldung lesbar. Keine
+// Geheimnisse, aber deine Auswertung geht niemanden etwas an -
+// gleiche Regel wie /api/analytics: Admin-Konto oder ANALYTICS_TOKEN
+// (Kopfzeile x-analytics-token).
+function nurAdmin(req, res, next) {
+  const token = process.env.ANALYTICS_TOKEN;
+  if (token && req.headers['x-analytics-token'] === token) return next();
+  return requireAuth(req, res, () => {
+    if (!req.user || req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Keine Berechtigung' });
+    }
+    next();
+  });
+}
 
 // ============================================
 // AUSWAHL FUER DEN NUTZER
@@ -150,7 +168,7 @@ router.post('/melden', optionalAuth, async (req, res, next) => {
 // ============================================
 // GET /api/fehler/shop/:name
 // ============================================
-router.get('/shop/:name', async (req, res, next) => {
+router.get('/shop/:name', nurAdmin, async (req, res, next) => {
   try {
     const warnungen = await FehlerLog.getShopWarnungen(req.params.name);
     res.json(warnungen || { shop: req.params.name, gesamtFehler: 0, warnungen: [] });
@@ -163,7 +181,7 @@ router.get('/shop/:name', async (req, res, next) => {
 // GET /api/fehler/statistik
 // Deine Monatsauswertung: haeufen sich Fehler in einer Stufe?
 // ============================================
-router.get('/statistik', async (req, res, next) => {
+router.get('/statistik', nurAdmin, async (req, res, next) => {
   try {
     res.json(await FehlerLog.getStatistiken());
   } catch (error) {

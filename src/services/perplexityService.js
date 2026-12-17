@@ -312,15 +312,24 @@ function wartezeit(antwortKopf, versuch) {
   return versuch * 1000 + Math.floor(Math.random() * 400);
 }
 
+// Kiara-Fix K3: jede Zusatz-Abfrage bucht ihren Stueckpreis bei der
+// Kostenbremse. Erst beim Aufruf geladen (keine Kreis-Abhaengigkeit),
+// und eine fehlgeschlagene Buchung stoppt nie die Suche.
+async function kostenBuchen(art) {
+  try { await require('./kostenbremse').einzelBuchen(art); } catch (_) { /* nur zaehlen */ }
+}
+
 async function anfrageSenden(koerper, sauber) {
   let letzterFehler = null;
 
   for (let versuch = 1; versuch <= VERSUCHE_MAX; versuch++) {
     try {
-      return await axios.post(API_URL, koerper, {
+      const antwort = await axios.post(API_URL, koerper, {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${API_KEY}` },
         timeout: ZEITLIMIT_MS
       });
+      await kostenBuchen('perplexity');
+      return antwort;
     } catch (e) {
       letzterFehler = e;
       const status = e.response && e.response.status;

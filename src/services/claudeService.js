@@ -42,8 +42,8 @@ const CLAUDE_CONFIG = {
  *   - KEIN Prefill: endet die Anfrage mit einer Assistenten-Nachricht
  *     ("{"), kommt Fehler 400.
  *   - kein temperature/top_p/top_k (Fehler 400).
- *   - Denken ist von selbst an. "disabled" gibt Fehler 400; ohne
- *     Werkzeuge schaltet thinking:{type:'between_tools'} es aus.
+ *   - Denken ist von selbst an. Welches "thinking"-Feld ein Modell
+ *     vertraegt, steht in denkenFeld() (unten) - nur dort.
  *   - Die Antwort kann mit einem "thinking"-Block beginnen: Text immer
  *     nach Typ lesen, nie content[0].text.
  * Alte Modelle (Haiku 4.5 und frueher) laufen GENAU wie bisher.
@@ -56,6 +56,23 @@ function istNeuesModell(modell) {
   const haupt = Number(t[1]);
   const neben = t[2] ? Number(t[2]) : 0;
   return haupt > 4 || (haupt === 4 && neben >= 6);
+}
+
+/**
+ * Das "thinking"-Feld fuer eine Anfrage - oder null (Feld weglassen).
+ * Anthropic-Doku, Seite "Thinking", Tabelle pro Modell (Stand 10.12.2026):
+ *   - Sonnet 5.5: {type:'between_tools'} = kein Denken vorab (schneller,
+ *     guenstiger). Mit Werkzeugen kommen kurze Zwischenstaende.
+ *   - Opus 5.5, Haiku 5.5, Fable, Mythos, Opus 5, Sonnet 5, 4.6-4.8:
+ *     "between_tools" gibt Fehler 400. Darum KEIN Feld: die 5er denken
+ *     dann von selbst (adaptiv), 4.6-4.8 denken ohne Feld nicht.
+ *   - Alte Modelle (Haiku 4.5): kein Feld.
+ * Korrektur 10.12.2026: vorher bekam JEDES neue Modell "between_tools" -
+ * mit Opus 5.5 waere jede Anfrage mit Fehler 400 gescheitert.
+ */
+function denkenFeld(modell) {
+  const m = String(modell || '').toLowerCase();
+  return /claude-sonnet-5-5(?!\d)/.test(m) ? { type: 'between_tools' } : null;
 }
 
 /** Text einer Antwort - nur Text-Bloecke, egal an welcher Stelle. */
@@ -282,11 +299,12 @@ V) TESTURTEIL.
 
 W) BIS ZU SIEBEN EMPFEHLUNGEN.
    Gib bis zu 7 Empfehlungen in deiner Rangfolge zurueck.
-   Platz 1 bis 3 AUSFUEHRLICH: 2 bis 3 "gruende", 1 bis 2 "nachteile",
+   JEDE Empfehlung AUSFUEHRLICH: 2 bis 3 "gruende", 1 bis 2 "nachteile",
    "fuerWen" (fuer wen es passt) und "nichtFuer" (fuer wen es NICHT
-   passt - ein konkreter Satz, kein Fuellsatz).
-   Platz 4 bis 7 KURZ: genau 1 Grund und 1 Nachteil, ohne fuerWen und
-   ohne nichtFuer.
+   passt - ein konkreter Satz, kein Fuellsatz). Ab Platz 4 zeigt die
+   App eine Kurzfassung - aber jedes Produkt kann nach vorn ruecken,
+   darum braucht jedes die volle Begruendung.
+   Ein Produkt mit PREIS-VERDACHT kommt nie auf Platz 1 bis 3.
    Nimm nur Produkte, die Zweck und Budget erfuellen. Lieber 4 gute
    als 7 mit Lueckenfuellern. Jedes Produkt nur einmal.
    Platz 2 und 3 sind echte Alternativen zu Platz 1: wenn die Liste
@@ -545,9 +563,10 @@ function anfrageKoerper(modell, userPrompt) {
         { role: 'assistant', content: '{' }
       ]
   };
-  // Neue Modelle denken sonst bei jeder Anfrage (kostet Zeit und Geld).
-  // Ohne Werkzeuge heisst "between_tools": kein Denken.
-  if (neu) koerper.thinking = { type: 'between_tools' };
+  // Sonnet 5.5 denkt sonst bei jeder Anfrage (kostet Zeit und Geld).
+  // Ohne Werkzeuge heisst "between_tools": kein Denken. Andere Modelle: denkenFeld().
+  const denken = denkenFeld(m);
+  if (denken) koerper.thinking = denken;
   return koerper;
 }
 
@@ -685,7 +704,7 @@ async function healthCheck() {
     await axios.post(
       CLAUDE_CONFIG.apiUrl,
       istNeuesModell(CLAUDE_CONFIG.model)
-        ? { model: CLAUDE_CONFIG.model, max_tokens: 16, thinking: { type: 'between_tools' }, messages: [{ role: 'user', content: 'Hi' }] }
+        ? { model: CLAUDE_CONFIG.model, max_tokens: 16, ...(denkenFeld(CLAUDE_CONFIG.model) ? { thinking: denkenFeld(CLAUDE_CONFIG.model) } : {}), messages: [{ role: 'user', content: 'Hi' }] }
         : { model: CLAUDE_CONFIG.model, max_tokens: 10, messages: [{ role: 'user', content: 'Hi' }] },
       {
         headers: {
@@ -712,6 +731,7 @@ module.exports = {
   buildUserPrompt,
   parseClaudeResponse,
   istNeuesModell,
+  denkenFeld,
   anfrageKoerper,
   antwortText,
   getProductRecommendation,

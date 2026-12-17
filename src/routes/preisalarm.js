@@ -78,16 +78,18 @@ router.post('/', requireAuth, async (req, res) => {
     // 409 statt 500: das ist kein Serverfehler, sondern eine Regel.
     // premiumNoetig sagt dem Frontend, dass es den Premium-Hinweis
     // zeigen soll statt einer Fehlermeldung.
-    return res.status(409).json({
+    // Kiara-Fix K1: falsche Eingaben (Zielpreis, Produkt) sind 400, Regeln 409
+    return res.status(ergebnis.ungueltig ? 400 : 409).json({
       error: ergebnis.grund,
       premiumNoetig: !!ergebnis.premiumNoetig
     });
   }
 
+  const ziel = ergebnis.alarm && ergebnis.alarm.zielPreis;
   res.status(201).json({
     alarm: ergebnis.alarm,
-    message: zielPreis
-      ? `Wir melden uns, sobald der Preis auf CHF ${Number(zielPreis).toFixed(2)} oder tiefer fällt.`
+    message: ziel
+      ? `Wir melden uns, sobald der Preis auf CHF ${Number(ziel).toFixed(2)} oder tiefer fällt.`
       : 'Wir melden uns, sobald der Preis deutlich fällt. Geprüft wird wöchentlich.'
   });
 });

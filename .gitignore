@@ -1,2 +1,9 @@
 .env
 node_modules/
+
+# Kiara-Fix K6: jede .env-Datei (auch Sicherungen und Kopien mit
+# Schluesseln) und die Sicherungen der Einbau-Skripte
+.env*
+*.vorher-*
+*.sicherung-*
+alt.txt

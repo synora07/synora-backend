@@ -19,14 +19,11 @@ const router = express.Router();
 
 const ProduktKlick = require('../models/ProduktKlick');
 
-// Blacklist aus der Shop-Datenbank, defensiv geladen
-let isBlacklisted = () => false;
-try {
-  const db = require('../services/shopDatabasePart3');
-  if (typeof db.isBlacklisted === 'function') isBlacklisted = db.isBlacklisted;
-} catch (e) {
-  console.warn('[go] Blacklist nicht geladen:', e.message);
-}
+// Kiara-Fix K4: Shop-Wahl, Endpreis und Blacklist stehen jetzt in
+// services/shopWahl.js. Der Klick fuehrt zu dem Shop, der auf der
+// Karte steht - vorher waehlte er neu und landete woanders.
+const shopWahl = require('../services/shopWahl');
+const { waehleShop, berechneEndpreis, landAusUrl } = shopWahl;
 
 // ============================================
 // KOSTENBREMSE - NEU am 03.10.2026
@@ -102,109 +99,6 @@ try {
 
 const FRONTEND = process.env.FRONTEND_URL || 'https://synora.li';
 
-// Ein Schweizer Shop darf bis zu diesem Anteil teurer sein und gewinnt
-// trotzdem - wegen Lieferzeit, Rueckgabe und Garantie.
-const CH_BONUS = 0.08; // 8 Prozent
-
-// Solange Zoll und Einfuhr-MwSt nicht gerechnet sind, kennen wir den
-// Endpreis auslaendischer Shops NICHT. Dann gewinnt immer der
-// Schweizer Shop - beim ihm stimmt der angezeigte Preis.
-// Auf false setzen, sobald berechneEndpreis() Zoll und MwSt liefert.
-const NUR_CH_BIS_ZOLL_GERECHNET = true;
-
-// ============================================
-// LAND AUS DER URL BESTIMMEN
-// ============================================
-function landAusUrl(url, name) {
-  const text = String(url || name || '').toLowerCase();
-
-  if (/\.ch(\/|$|\?)/.test(text) || /\.ch"/.test(text) || text.includes('.ch/')) return 'CH';
-  if (text.includes('.de/') || /\.de(\/|$|\?)/.test(text)) return 'DE';
-  if (text.includes('.at/')) return 'AT';
-  if (text.includes('.fr/')) return 'FR';
-  if (text.includes('.it/')) return 'IT';
-  if (text.includes('.co.uk')) return 'UK';
-  if (text.includes('.com/')) return 'INT';
-  return 'UNBEKANNT';
-}
-
-// ============================================
-// ENDPREIS
-// ============================================
-// ACHTUNG: Zoll und Einfuhr-MwSt sind noch NICHT berechnet.
-// Solange `vollstaendig` false ist, darf im Frontend nie
-// "Endpreis" stehen, sondern nur "Preis beim Shop".
-// ============================================
-function berechneEndpreis(store) {
-  const basis =
-    typeof store.extracted_price === 'number'
-      ? store.extracted_price
-      : typeof store.extracted_total === 'number'
-        ? store.extracted_total
-        : null;
-
-  let versand = 0;
-  const versandText = String(store.shipping || '').toLowerCase();
-  if (versandText && !/gratis|free|kostenlos|0\.00/.test(versandText)) {
-    const treffer = versandText.match(/[\d.,]+/);
-    if (treffer) {
-      const zahl = Number.parseFloat(treffer[0].replace(',', '.'));
-      if (Number.isFinite(zahl)) versand = zahl;
-    }
-  }
-
-  const land = landAusUrl(store.link, store.name);
-  const inland = land === 'CH';
-
-  return {
-    basis,
-    versand,
-    zoll: null,   // TODO: Schweizer Zollregeln, separat recherchieren
-    mwst: null,   // TODO: Einfuhr-MwSt
-    land,
-    summe: basis === null ? null : Math.round((basis + versand) * 100) / 100,
-    // Nur bei Schweizer Shops ist der Preis schon der Endpreis
-    vollstaendig: inland && basis !== null
-  };
-}
-
-// ============================================
-// SHOP AUSWAEHLEN
-// Nicht der niedrigste Produktpreis gewinnt, sondern der
-// niedrigste Preis in die Schweiz. Bei aehnlichem Preis
-// gewinnt der Schweizer Shop.
-// ============================================
-function waehleShop(stores) {
-  const kandidaten = [];
-
-  for (const s of stores || []) {
-    if (!s || !s.link) continue;
-    if (isBlacklisted(s.name || '')) continue;
-
-    const preis = berechneEndpreis(s);
-    if (preis.summe === null) continue;
-
-    kandidaten.push({ store: s, preis });
-  }
-
-  if (!kandidaten.length) return null;
-
-  kandidaten.sort((a, b) => a.preis.summe - b.preis.summe);
-  const guenstigster = kandidaten[0];
-
-  // Guenstigster Schweizer Shop (Liste ist bereits sortiert)
-  const schweizer = kandidaten.find((k) => k.preis.land === 'CH');
-  if (!schweizer) return guenstigster;
-  if (schweizer === guenstigster) return schweizer;
-
-  // Ohne Zollberechnung ist der auslaendische Preis nur der halbe Preis.
-  // Dann nehmen wir den, bei dem wir den Endpreis kennen.
-  if (NUR_CH_BIS_ZOLL_GERECHNET) return schweizer;
-
-  const aufschlag = (schweizer.preis.summe - guenstigster.preis.summe) / guenstigster.preis.summe;
-  return aufschlag <= CH_BONUS ? schweizer : guenstigster;
-}
-
 // ============================================
 // HAENDLERLISTE HOLEN
 // ============================================
@@ -245,6 +139,7 @@ router.get('/:kurzId', async (req, res) => {
     // ---------- 1. Schon gemerkt? Dann kostet es nichts ----------
     let gewaehlt = ausGedaechtnis(kurzId);
     let ausSpeicher = !!gewaehlt;
+    const ausGedaechtnisGeholt = !!gewaehlt;
 
     // ---------- 2. Sonst: darf das Geld kosten? ----------
     if (!gewaehlt) {
@@ -271,9 +166,14 @@ router.get('/:kurzId', async (req, res) => {
       if (darf.erlaubt) {
         try {
           const haendler = await holeHaendler(eintrag.token);
-          gewaehlt = waehleShop(haendler);
+          // Kiara-Fix K4: zum Shop der Karte, nicht neu waehlen
+          gewaehlt = shopWahl.zielBeimKlick({
+            stores: haendler,
+            angezeigterShop: eintrag.angezeigterShop,
+            angezeigterLink: eintrag.angezeigterLink
+          });
           if (gewaehlt) insGedaechtnis(kurzId, gewaehlt);
-          console.log(`[go] ${kurzId}: ${haendler.length} Haendler, gewaehlt: ${gewaehlt ? gewaehlt.store.name : 'keiner'}`);
+          console.log(`[go] ${kurzId}: ${haendler.length} Haendler, Ziel: ${gewaehlt ? `${gewaehlt.store.name} (${gewaehlt.wie})` : 'keiner'}`);
         } catch (e) {
           console.error('[go] Haendlerliste fehlgeschlagen:', e.message);
         }
@@ -295,8 +195,21 @@ router.get('/:kurzId', async (req, res) => {
           console.log(`[go] ${kurzId}: nutze den Shop vom letzten Mal (${alt.name})`);
         }
       }
-    } else {
+    } else if (ausGedaechtnisGeholt) {
       console.log(`[go] ${kurzId}: aus dem Gedaechtnis (${gewaehlt.store.name}) - keine Abfrage noetig`);
+    }
+
+    // ---------- Kiara-Fix K4: letzter Ausweg = Link der Karte ----------
+    // Faellt die Haendlerliste aus oder ist kein Geld mehr da, geht
+    // der Nutzer trotzdem zum angezeigten Shop statt auf eine
+    // Fehlerseite.
+    if (!gewaehlt && shopWahl.sichererLink(eintrag.angezeigterLink)) {
+      gewaehlt = {
+        store: { name: eintrag.angezeigterShop || null, link: eintrag.angezeigterLink },
+        preis: { summe: null, land: landAusUrl(eintrag.angezeigterLink, eintrag.angezeigterShop), vollstaendig: false }
+      };
+      ausSpeicher = true;
+      console.log(`[go] ${kurzId}: Link aus der Suche (${eintrag.angezeigterShop})`);
     }
 
     // Klick zaehlen - auch wenn die Weiterleitung scheitert.

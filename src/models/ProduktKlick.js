@@ -31,6 +31,9 @@ const produktKlickSchema = new mongoose.Schema({
   angezeigterPreis: { type: String, default: '' },
   angezeigterPreisWert: { type: Number, default: null },
   angezeigterShop: { type: String, default: '' },
+  // Kiara-Fix K4: Link des angezeigten Angebots aus der Suche. Der
+  // Klick fuehrt zu DIESEM Shop, nicht zu einem neu gewaehlten.
+  angezeigterLink: { type: String, default: '' },
 
   // Kontext der Suche
   // sucheId verbindet alle Produkte EINER Suche - damit eine spaetere

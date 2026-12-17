@@ -35,6 +35,7 @@ const PreisAlarm = require('../models/PreisAlarm');
 const PushAbo = require('../models/PushAbo');
 const benachrichtigung = require('./benachrichtigung');
 const kostenbremse = require('./kostenbremse');
+const PID = require('./produktId');
 
 // ============================================
 // DER KAUFWEG - behoben am 10.10.2026
@@ -97,14 +98,31 @@ function maxAlarme(istPremium) {
 
 async function anlegen({ nutzerId, istPremium = false, produkt, zielPreis = null, kanaele = ['email'] }) {
   if (!nutzerId) return { ok: false, grund: 'nicht angemeldet' };
-  if (!produkt || !produkt.name) return { ok: false, grund: 'Produkt fehlt' };
+  if (!produkt || typeof produkt !== 'object' || typeof produkt.name !== 'string' || !produkt.name.trim()) {
+    return { ok: false, grund: 'Produkt fehlt', ungueltig: true };
+  }
 
   const preis = Number(produkt.priceValue);
   if (!Number.isFinite(preis) || preis <= 0) {
     // Ohne lesbaren Preis gibt es nichts zu beobachten. Das ist
     // dieselbe Regel wie bei der Budgetwand: lieber gar nicht als
     // auf gut Glueck.
-    return { ok: false, grund: 'Preis nicht lesbar' };
+    return { ok: false, grund: 'Preis nicht lesbar', ungueltig: true };
+  }
+
+  // Kiara-Fix K1: Zielpreis pruefen. Vorher wurde -5 still zu "kein Ziel"
+  // (die Meldung sagte aber "CHF -5.00"), und 99'999 bei Preis 99 meldete
+  // beim ersten Lauf "Preis gefallen", obwohl nichts gefallen war.
+  let ziel = null;
+  if (zielPreis !== null && zielPreis !== undefined && zielPreis !== '') {
+    ziel = Number(zielPreis);
+    if (!Number.isFinite(ziel) || ziel <= 0) {
+      return { ok: false, grund: 'Der Zielpreis muss eine Zahl über 0 sein.', ungueltig: true };
+    }
+    if (ziel >= preis) {
+      return { ok: false, grund: `Der Zielpreis muss unter dem heutigen Preis von CHF ${preis.toFixed(2)} liegen.`, ungueltig: true };
+    }
+    ziel = Math.round(ziel * 100) / 100;
   }
 
   const grenze = maxAlarme(istPremium);
@@ -117,7 +135,8 @@ async function anlegen({ nutzerId, istPremium = false, produkt, zielPreis = null
 
   // Ein bestehender Alarm auf dasselbe Produkt wird nur
   // aufgefrischt und zaehlt darum nicht als neuer.
-  const produktIdPruef = produkt.produktId || produkt.googleProduktId || produkt.id || produkt.name;
+  // Kiara-Fix K1: feste ID statt Platznummer "p_01" (siehe produktId.js)
+  const produktIdPruef = PID.ausAlarm(produkt);
   const schonDa = await PreisAlarm.countDocuments({ nutzer: nutzerId, produktId: produktIdPruef });
 
   if (!schonDa && wieViele >= grenze) {
@@ -133,17 +152,17 @@ async function anlegen({ nutzerId, istPremium = false, produkt, zielPreis = null
   }
 
   // produktId ist der Schluessel, nach dem gebuendelt wird.
-  const produktId = produkt.produktId || produkt.googleProduktId || produkt.id || produkt.name;
+  const produktId = produktIdPruef;
 
   try {
     const alarm = await PreisAlarm.findOneAndUpdate(
       { nutzer: nutzerId, produktId },
       {
         $set: {
-          produktName: produkt.name,
-          suchbegriff: produkt.suchbegriff || produkt.name,
-          bildUrl: produkt.imageUrl || produkt.bildUrl || '',
-          zielPreis: Number.isFinite(Number(zielPreis)) && Number(zielPreis) > 0 ? Number(zielPreis) : null,
+          produktName: produkt.name.trim().slice(0, 200),
+          suchbegriff: (typeof produkt.suchbegriff === 'string' && produkt.suchbegriff.trim() ? produkt.suchbegriff : produkt.name).trim().slice(0, 200),
+          bildUrl: typeof (produkt.imageUrl || produkt.bildUrl) === 'string' ? (produkt.imageUrl || produkt.bildUrl).slice(0, 500) : '',
+          zielPreis: ziel,
           kanaele: kanaele.filter((k) => ['email', 'push'].includes(k)),
           aktiv: true
         },
@@ -195,10 +214,14 @@ async function pruefeAlle({ suchen = null, jetzt = new Date() } = {}) {
   }
 
   // ---------- Buendeln ----------
+  // Kiara-Fix K1: gebuendelt wird nach Produkt-ID UND Suchbegriff. Alte
+  // Alarme tragen noch die Platznummer "p_01" - mit der ID allein landeten
+  // zwei verschiedene Produkte in einem Buendel und bekamen denselben Preis.
   const nachProdukt = new Map();
   for (const a of faellig) {
-    if (!nachProdukt.has(a.produktId)) nachProdukt.set(a.produktId, []);
-    nachProdukt.get(a.produktId).push(a);
+    const schluessel = `${a.produktId}|${PID.nameSchluessel(a.suchbegriff || a.produktName)}`;
+    if (!nachProdukt.has(schluessel)) nachProdukt.set(schluessel, []);
+    nachProdukt.get(schluessel).push(a);
   }
 
   const produkte = [...nachProdukt.entries()].slice(0, MAX_PRODUKTE_PRO_LAUF);
@@ -212,7 +235,7 @@ async function pruefeAlle({ suchen = null, jetzt = new Date() } = {}) {
   let geprueft = 0;
   let gestoppt = null;
 
-  for (const [produktId, alarme] of produkte) {
+  for (const [, alarme] of produkte) {
     // ---------- Kostenbremse ----------
     // Auch ein Hintergrundlauf darf das Budget nicht leeren.
     const darf = await kostenbremse.darfSuchen({ istPremium: true, istGast: false, ip: null });
@@ -231,7 +254,7 @@ async function pruefeAlle({ suchen = null, jetzt = new Date() } = {}) {
     }
     geprueft += 1;
 
-    const treffer = bestesAngebot(ergebnis, produktId, vorbild.produktName);
+    const treffer = bestesAngebot(ergebnis, vorbild.produktId, vorbild.produktName);
 
     for (const a of alarme) {
       a.zuletztGeprueft = jetzt;

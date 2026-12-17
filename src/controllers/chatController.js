@@ -16,6 +16,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { festeProduktId } = require('../services/produktId');
 const claudeService = require('../services/claudeService');
 const serpApiService = require('../services/serpApiService');
 const ProduktKlick = require('../models/ProduktKlick');
@@ -140,55 +141,100 @@ function cleanText(text) {
 // "Stutz" ist im Schweizer Alltag das normale Wort fuer Franken.
 // Wer so schreibt, meint ein Budget - und Regel 4 sagt, dass
 // nichts darueber gezeigt wird.
-const WAEHRUNG = "(?:chf|franken|franke|fr\\b\\.?|st(?:u|\u00fc|ue)tz(?:li)?|eur|euro|\u20ac)";
+// Kiara-Fix K2: Die Endung wird geprueft. Vorher stand "eur" vor
+// "euro" - aus "bis 800 Euro" blieb ein "o" im Suchbegriff stehen.
+// Der Nachsatz (?![a-z...]) verhindert, dass "fr" in "frisch" oder
+// "eur" in "europa" als Waehrung gelesen wird. Die aeussere Klammer
+// ist noetig: ohne sie wuerde ein angehaengtes "?" nur den Nachsatz
+// betreffen, nicht das ganze Wort.
+const WAEHRUNG = "(?:(?:chf|franken|franke|fr\\.?|st(?:u|\u00fc|ue)tz(?:li)?|euros?|eur|\u20ac)(?![a-z\u00e4\u00f6\u00fc]))";
+
+// Eine Zahl, wie Menschen sie schreiben: 300, 1'000, 1.299,00, 300.-
+// und - neu in K2 - "2 000" (Leerzeichen als Tausender-Trennung, in
+// der Schweiz ueblich). Danach darf keine Ziffer folgen, sonst
+// koennte das Muster eine Zahl halbieren ("27" -> "2").
+const ZAHL = "(?:\\d{1,3}(?:[ \u00a0\u202f]\\d{3})+(?:[.,]\\d{1,2})?|\\d[\\d'\u2019.,]*)(?!\\d)";
+
+// Masse sind kein Preis: "bis 27 Zoll", "unter 2 kg", "ab 3 Jahren".
+const KEINE_EINHEIT = "(?!\\s*(?:zoll|\"|\u201d|cm|mm|kg|gb|tb|mb|watt|liter|jahr|monat|tag|wochen|st(?:\u00fc|ue)ck|stk|personen|kw|hz|mah|%|x\\s*\\d|m(?![a-z\u00e4\u00f6\u00fc])|g(?![a-z\u00e4\u00f6\u00fc])|w(?![a-z\u00e4\u00f6\u00fc])|l(?![a-z\u00e4\u00f6\u00fc])|v(?![a-z\u00e4\u00f6\u00fc])))";
+
+// Wortanfang, der auch vor Umlauten gilt (\b kennt kein "ü")
+const ANFANG = "(?<![a-z\u00e4\u00f6\u00fc\u00df])";
+
+// Satzende: nach der Zahl kommt nichts mehr oder ein Satzzeichen
+const SATZENDE = "(?=\\s*(?:$|[?!.,;)]))";
+
+// Mindestpreis - KEIN Budget-Deckel. "Velo ab 500 Fr" heisst: nicht
+// billiger als 500. Vor K2 las Kiara das als Hoechstpreis und
+// filterte jedes Velo ueber 500 weg. "nicht ueber" und "nicht mehr
+// als" sind dagegen ein Deckel - darum der Rueckblick auf "nicht".
+const MINDEST = ANFANG + "(?<!nicht\\s)(?:ab|mindestens|minimum|min\\.|(?:\u00fc|ue)ber|mehr\\s+als)\\s*" + WAEHRUNG + "?\\s*" + ZAHL + KEINE_EINHEIT + "\\s*(?:" + WAEHRUNG + "|\\.-)?";
+
+// Betraege direkt nach diesen Woertern sind kein Budget
+// ("Laptop bis 800, Versand max 10 Fr").
+const NEBENKOSTEN = /(?:versand|porto|lieferkosten|liefergeb|gutschein|rabatt|geb(?:\u00fc|ue)hr)[^\d,;.]{0,15}$/i;
 
 // ============================================
 // BUDGET AUS DER ANFRAGE LESEN
 // Provisorium, bis Stufe 1 (Absicht verstehen) gebaut ist.
-// Erkennt: "bis 1000", "unter CHF 500", "max. 200.-", "1'500 Franken"
+// Erkennt: "bis 1000", "unter CHF 500", "max. 200.-", "1'500 Franken",
+// "bis 2 000 CHF", "zwischen 100 und 200" (-> 200).
+// Kein Deckel: "ab 500 Fr", "mindestens 200 CHF", "ueber 1000".
+//
+// Kiara-Fix K2: Es gilt der LETZTE Betrag im Text. Antwortet jemand
+// auf die Rueckfrage mit "Sport, aber lieber bis 300 Franken", steht
+// im zusammengesetzten Text erst "bis 100", dann "bis 300". Vorher
+// gewann die erste Zahl - die Korrektur des Nutzers ging verloren.
 // ============================================
 function extrahiereBudget(text) {
   if (!text) return null;
-  const s = String(text).toLowerCase();
+
+  // Mindestpreise zuerst entfernen, damit "500 Fr" in "ab 500 Fr"
+  // nicht als Budget gelesen wird.
+  const s = String(text).toLowerCase().replace(new RegExp(MINDEST, 'gi'), ' ');
 
   // Die Muster werden aus WAEHRUNG gebaut, damit ein neues
   // Waehrungswort nur an EINER Stelle nachgetragen werden muss.
   const muster = [
+    // "zwischen 100 und 200" -> der obere Wert ist der Deckel
+    new RegExp(ANFANG + "zwischen\\s*" + WAEHRUNG + "?\\s*" + ZAHL + "\\s*(?:" + WAEHRUNG + ")?\\s*(?:und|bis|-|\u2013)\\s*" + WAEHRUNG + "?\\s*(" + ZAHL + ")" + KEINE_EINHEIT, 'gi'),
     // "bis 200", "unter CHF 500", "max. 200.-", "nicht mehr als 80 Stutz"
-    new RegExp("(?:bis|unter|max(?:imal)?\\.?|hoechstens|h\u00f6chstens|nicht mehr als)\\s*" + WAEHRUNG + "?\\s*([\\d'\u2019.,]+)", "i"),
+    new RegExp(ANFANG + "(?:bis|unter|max(?:imal)?\\.?|hoechstens|h\u00f6chstens|nicht\\s+mehr\\s+als|nicht\\s+(?:\u00fc|ue)ber)\\s*" + WAEHRUNG + "?\\s*(" + ZAHL + ")" + KEINE_EINHEIT, 'gi'),
     // "50 Franken", "60 stutz", "1200 fr", "1'500.-"
-    new RegExp("([\\d'\u2019.,]+)\\s*(?:" + WAEHRUNG + "|\\.-)", "i"),
+    new RegExp("(" + ZAHL + ")\\s*(?:" + WAEHRUNG + "|\\.-)", 'gi'),
     // "Budget etwa 160"
-    /budget[^\d]{0,15}([\d'’.,]+)/i
+    /budget[^\d]{0,15}([\d'’.,]+)/gi
   ];
 
+  let letzter = null;
   for (const m of muster) {
-    const treffer = s.match(m);
-    if (!treffer) continue;
-
-    const zahl = zuZahl(treffer[1]);
-    if (zahl && zahl >= 5 && zahl <= 100000) return zahl;
+    for (const treffer of s.matchAll(m)) {
+      const zahl = zuZahl(treffer[1]);
+      if (!zahl || zahl < 5 || zahl > 100000) continue;
+      if (NEBENKOSTEN.test(s.slice(Math.max(0, treffer.index - 30), treffer.index))) continue;
+      // Die Stelle, an der die ZAHL steht - nicht der Anfang des
+      // Treffers. So zaehlt "bis 300" und "300 Franken" als dieselbe
+      // Stelle.
+      const stelle = treffer.index + treffer[0].lastIndexOf(treffer[1]);
+      if (!letzter || stelle > letzter.stelle) letzter = { stelle, zahl };
+    }
   }
 
-  return null;
+  return letzter ? letzter.zahl : null;
 }
 
+// Kiara-Fix K2: liest auch "2 000", "1.299,00" und "1.299".
+// Steht am Ende ein Punkt oder Komma mit 1-2 Ziffern, sind das
+// Rappen. Alle anderen Punkte, Kommas, Apostrophe und Leerzeichen
+// sind Tausender-Trennungen. Vorher wurde "1.299" zu 1.299.
 function zuZahl(roh) {
-  if (!roh) return null;
-  const sauber = String(roh).replace(/['’\s]/g, '');
-  const letztesKomma = sauber.lastIndexOf(',');
-  const letzterPunkt = sauber.lastIndexOf('.');
-
-  let normalisiert;
-  if (letztesKomma > letzterPunkt) {
-    normalisiert = sauber.replace(/\./g, '').replace(',', '.');
-  } else if (letzterPunkt > letztesKomma) {
-    normalisiert = sauber.replace(/,/g, '');
-  } else {
-    normalisiert = sauber;
-  }
-
-  const zahl = Number.parseFloat(normalisiert);
+  if (roh === null || roh === undefined) return null;
+  const s = String(roh).replace(/[\s\u00a0\u202f'’]/g, '').replace(/[.,]+$/, '');
+  if (!s) return null;
+  const rappen = s.match(/[.,](\d{1,2})$/);
+  const ganz = (rappen ? s.slice(0, -rappen[0].length) : s).replace(/[.,]/g, '');
+  if (!/^\d+$/.test(ganz)) return null;
+  const zahl = Number(ganz + (rappen ? '.' + rappen[1] : ''));
   return Number.isFinite(zahl) ? zahl : null;
 }
 
@@ -203,10 +249,29 @@ function sucheBegriff(text) {
   if (!text) return '';
   let s = String(text);
 
-  // Budget- und Preisangaben entfernen
-  s = s.replace(new RegExp("\\b(?:bis|unter|max(?:imal)?\\b\\.?|hoechstens|h\u00f6chstens|nicht mehr als)\\s*" + WAEHRUNG + "?\\s*[\\d'\u2019.,]+\\s*(?:" + WAEHRUNG + "|\\.-|-)?", "gi"), ' ');
+  // ---------- Budget- und Preisangaben entfernen ----------
+  // Kiara-Fix K2: Preisspannen, "ab", "mindestens" und "um die"
+  // blieben vorher im Suchbegriff stehen - Google suchte dann
+  // woertlich nach "Kopfhoerer zwischen 100 und".
+  //
+  // Spannen zuerst, sonst nimmt das "bis"-Muster nur die zweite
+  // Haelfte weg und "fuer 100" bleibt stehen.
+  s = s.replace(new RegExp(ANFANG + "zwischen\\s+" + WAEHRUNG + "?\\s*" + ZAHL + "\\s*(?:" + WAEHRUNG + ")?\\s*(?:und|bis|-|\u2013)\\s*" + WAEHRUNG + "?\\s*" + ZAHL + KEINE_EINHEIT + "\\s*(?:" + WAEHRUNG + "|\\.-)?", 'gi'), ' ');
+  // "100-200 CHF", "fuer 100 bis 150 CHF", "von 50 bis 80 Fr."
+  // Nur mit Waehrung am Ende - "128-256 GB" ist keine Preisspanne.
+  // Der Rueckblick verhindert, dass aus "140x200 bis 500 Franken"
+  // die "200" weggenommen wird.
+  s = s.replace(new RegExp("(?<![\\w.,'\u2019])(?:(?:von|f(?:\u00fc|ue)r|ab)\\s+)?" + WAEHRUNG + "?\\s*" + ZAHL + "\\s*(?:" + WAEHRUNG + ")?\\s*(?:bis|-|\u2013)\\s*" + WAEHRUNG + "?\\s*" + ZAHL + "\\s*(?:" + WAEHRUNG + "|\\.-)", 'gi'), ' ');
+  // "ab 500 Fr", "mindestens 200 CHF" - mit Waehrung oder am Satzende
+  s = s.replace(new RegExp(ANFANG + "(?<!nicht\\s)(?:ab|mindestens|minimum|min\\.|(?:\u00fc|ue)ber|mehr\\s+als)\\s*" + WAEHRUNG + "?\\s*" + ZAHL + KEINE_EINHEIT + "(?:\\s*(?:" + WAEHRUNG + "|\\.-)|" + SATZENDE + ")", 'gi'), ' ');
+  // "um die 300 Franken", "so um 250.-"
+  s = s.replace(new RegExp(ANFANG + "um(?:\\s+die)?\\s+" + WAEHRUNG + "?\\s*" + ZAHL + KEINE_EINHEIT + "(?:\\s*(?:" + WAEHRUNG + "|\\.-)|" + SATZENDE + ")", 'gi'), ' ');
+  // "bis 300", "unter CHF 500", "max. 200.-" - aber nicht "bis 27 Zoll"
+  s = s.replace(new RegExp(ANFANG + "(?:bis|unter|max(?:imal)?\\.?|hoechstens|h\u00f6chstens|nicht\\s+mehr\\s+als|nicht\\s+(?:\u00fc|ue)ber)\\s*" + WAEHRUNG + "?\\s*" + ZAHL + KEINE_EINHEIT + "\\s*(?:" + WAEHRUNG + "|\\.-|-)?", 'gi'), ' ');
   s = s.replace(new RegExp("\\bbudget\\b[^\\w]*[\\d'\u2019.,]*\\s*" + WAEHRUNG + "?", "gi"), ' ');
-  s = s.replace(new RegExp("[\\d'\u2019.,]+\\s*(?:" + WAEHRUNG + "|\\.-)", "gi"), ' ');
+  s = s.replace(new RegExp(ZAHL + "\\s*(?:" + WAEHRUNG + "|\\.-)", "gi"), ' ');
+  // Uebrig gebliebene Bindestriche ("Galaxy S24 - ")
+  s = s.replace(/(^|\s)[-\u2013]+(?=\s|$)/g, ' ');
 
   // ---------- Umgangssprache entfernen ----------
   // Gemessen am 28.09.: "hab was gesucht fuer grosse Hunde, so 50
@@ -497,11 +562,18 @@ const KEIN_PRODUKT = [
  * Schweizer Preise schreiben Tausender mit Apostroph: CHF 1'049.00.
  */
 function preisAusText(text) {
-  // Apostroph und Leerzeichen sind Tausendertrenner, nicht Komma
-  const sauber = String(text || '').replace(/['’\u2019\s]/g, '').replace(',', '.');
-  const treffer = sauber.match(/(\d+(?:\.\d{1,2})?)/);
+  // Kiara-Fix K2: auch das deutsche Format "1.299,00 €" und "1.299 €".
+  // Vorher wurde daraus 1.299 - ein Laptop fuer 1299 rutschte unter
+  // ein Budget von 1000 durch ("Text gilt" in preisSicher).
+  //
+  // Erst die Zahl als Ganzes finden (mit Tausender-Trennung aus
+  // Apostroph, Punkt, Komma oder Leerzeichen), dann lesen wie zuZahl:
+  // 1-2 Ziffern am Ende nach Punkt/Komma sind Rappen, alles andere
+  // sind Tausender-Trennungen.
+  const s = String(text || '');
+  const treffer = s.match(/\d{1,3}(?:[\s\u00a0\u202f'’.,]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d)/);
   if (!treffer) return null;
-  const zahl = Number(treffer[1]);
+  const zahl = zuZahl(treffer[0]);
   return Number.isFinite(zahl) && zahl > 0 ? zahl : null;
 }
 
@@ -579,6 +651,9 @@ function baueProdukt(quelle, extras = {}) {
     // Die interne ID wandert mit, damit der Mitschrieb das Ergebnis
     // den Kandidaten zuordnen kann. Das Frontend zeigt sie nicht an.
     id: quelle.id || null,
+    // Kiara-Fix K1: bleibt fuer dasselbe Produkt in jeder Suche gleich
+    // (Google-Produktnummer oder Pruefsumme des Namens) - fuer den Preisalarm.
+    produktId: festeProduktId(quelle),
     name: toText(quelle.title || quelle.name, 'Produkt'),
     shopName: toText(quelle.source || quelle.shop, 'Shop'),
     shopUrl: toText(quelle.link || quelle.productLink, ''),
@@ -626,6 +701,8 @@ async function baueKlickLinks(produkte, quellen, kontext) {
         angezeigterPreis: produkte[i].price || '',
         angezeigterPreisWert: produkte[i].priceValue,
         angezeigterShop: produkte[i].shopName,
+        // Kiara-Fix K4: der Klick fuehrt zu diesem Shop (siehe services/shopWahl.js)
+        angezeigterLink: typeof q.link === 'string' ? q.link.slice(0, 2000) : '',
         sucheId: kontext.sucheId || null,
         suchanfrage: kontext.anfrage || '',
         budget: kontext.budget || null,
@@ -693,6 +770,9 @@ function istPremium(req) {
   return !!(req.user && (req.user.stufe === 'kiara_plus' || req.user.stufe === 'nora'));
 }
 
+// Kiara-Fix K2: laengste erlaubte Nachricht (Zeichen)
+const MAX_NACHRICHT = 1500;
+
 const sendMessage = async (req, res) => {
   const start = Date.now();
   // Vor dem try, damit der catch-Block den Mitschrieb auch sieht
@@ -703,6 +783,17 @@ const sendMessage = async (req, res) => {
 
     if (!message || !String(message).trim()) {
       return res.status(400).json({ error: 'Nachricht fehlt' });
+    }
+
+    // ---------- Kiara-Fix K2: Deckel fuer die Laenge ----------
+    // Gemessen: eine Nachricht mit 20'000 Zeichen ging ungekuerzt an
+    // Claude (24'464 Zeichen Anfrage) - jedes Zeichen kostet KI-Geld,
+    // und eine Einkaufsfrage braucht nie so viel. Abgelehnt wird VOR
+    // jeder Suche; die Suche wird darum auch nicht gezaehlt.
+    if (String(message).length > MAX_NACHRICHT) {
+      return res.status(400).json({
+        error: `Deine Nachricht ist zu lang. Beschreib bitte in höchstens ${MAX_NACHRICHT} Zeichen, was du suchst.`
+      });
     }
 
     // ---------- Land (International I2/I3, 3.12.2026) ----------
@@ -1071,11 +1162,10 @@ const sendMessage = async (req, res) => {
         const eingebaut = kiaraAuswahl.einbauen(gefunden, recherche);
         gefunden = eingebaut.liste;
         console.log(`[kandidaten] ${eingebaut.markiert} Treffer mit Testurteil, ${eingebaut.neu} nachgesucht dazu`);
-        // KOSTEN: Recherche (ca. 0.5 Rp) und hoechstens 3 Nachsuchen
-        // (je ca. 1.2 Rp) stecken im Preis je Suche (KOSTEN_GUENSTIG /
-        // KOSTEN_QUALITAET in Railway). nachbuchen() wuerde jede Nachsuche
-        // zum vollen Suchpreis buchen - zehnmal zu viel, der Tagesdeckel
-        // waere nach wenigen Dutzend Suchen zu.
+        // KOSTEN (Kiara-Fix K3): Recherche und Nachsuchen buchen ihren
+        // Stueckpreis selbst (rechercheDienste.js -> kostenbremse.
+        // einzelBuchen). Vorher steckten sie angeblich im Suchpreis -
+        // gemessen lief ein Drittel der Kosten an der Bremse vorbei.
         const extra = recherche.verbrauch && Number.isFinite(recherche.verbrauch.suchen) ? recherche.verbrauch.suchen : 0;
         if (extra > 0) console.log(`[kosten] Recherche: ${extra} Nachsuche(n) bei SerpApi`);
       }
@@ -1512,6 +1602,9 @@ const sendMessage = async (req, res) => {
     const quellen = []; // gleiche Reihenfolge wie produkte
     const gestrichen = []; // was die Faktenpruefung entfernt hat
     const verdaechtig = new Map(); // Produkte mit Faelschungsverdacht
+    // Kiara-Fix K3: Kurzfassung je Karte (1 Grund, 1 Nachteil) - wird
+    // erst NACH dem Umsortieren auf Platz 4 bis 7 angewendet.
+    const kurzfassung = new Map();
     let antwortText;
 
     if (bewertung.success && bewertung.empfehlungen.length) {
@@ -1522,9 +1615,14 @@ const sendMessage = async (req, res) => {
       }
 
       for (const emp of bewertung.empfehlungen) {
-        // Kiara 2.0: bis zu 7 Empfehlungen, die ersten 3 ausfuehrlich
+        // Kiara 2.0: bis zu 7 Empfehlungen
         if (produkte.length >= kiaraAuswahl.MAX_EMPFEHLUNGEN) break;
-        const ausfuehrlich = produkte.length < kiaraAuswahl.AUSFUEHRLICH;
+        // Kiara-Fix K3: JEDE Karte wird zuerst ausfuehrlich gebaut.
+        // Vorher bekamen nur die ersten drei Gruende, "fuer wen" und
+        // "nicht fuer". Rueckte danach ein Produkt nach vorn (Konsens,
+        // Preisverdacht), stand die "Beste Wahl" mit einem einzigen
+        // Grund da. Gekuerzt wird jetzt erst auf der fertigen
+        // Reihenfolge (siehe "Kurzfassung ab Platz 4").
         // Nachschlagen statt suchen - das ist der eigentliche Fix
         const quelle = nachId.get(emp.produkt_id);
         if (!quelle) continue;
@@ -1541,14 +1639,14 @@ const sendMessage = async (req, res) => {
         // die Zusammenfassung - darum standen "Guenstiger als p_02"
         // und "teurer als p_03" in den Begruendungen.
         const vorteilePruefung = faktenpruefung.saetzePruefen(
-          toList(emp.gruende, ausfuehrlich ? 3 : 1).map((t) => cleanText(idsErsetzen(t, nachId))).filter(Boolean), quelle
+          toList(emp.gruende, 3).map((t) => cleanText(idsErsetzen(t, nachId))).filter(Boolean), quelle
         );
         const nachteilePruefung = faktenpruefung.saetzePruefen(
-          toList(emp.nachteile, ausfuehrlich ? 2 : 1).map((t) => cleanText(idsErsetzen(t, nachId))).filter(Boolean), quelle
+          toList(emp.nachteile, 2).map((t) => cleanText(idsErsetzen(t, nachId))).filter(Boolean), quelle
         );
-        // "Passt nicht, wenn ..." - nur bei den ersten drei, ebenso geprueft
+        // "Passt nicht, wenn ..." - ebenso geprueft
         let nichtFuer = '';
-        if (ausfuehrlich && emp.nichtFuer) {
+        if (emp.nichtFuer) {
           const nichtFuerPruefung = faktenpruefung.saetzePruefen(
             [cleanText(idsErsetzen(toText(emp.nichtFuer, ''), nachId))].filter(Boolean), quelle
           );
@@ -1559,7 +1657,7 @@ const sendMessage = async (req, res) => {
         }
         // "Passt fuer ..." wird jetzt angezeigt - also auch geprueft
         let fuerWenGeprueft = '';
-        if (ausfuehrlich && emp.fuerWen) {
+        if (emp.fuerWen) {
           const fuerWenPruefung = faktenpruefung.saetzePruefen(
             [cleanText(idsErsetzen(toText(emp.fuerWen, ''), nachId))].filter(Boolean), quelle
           );
@@ -1600,18 +1698,23 @@ const sendMessage = async (req, res) => {
           console.warn(`[fakten] ${quelle.id}: kein belegbarer Nachteil uebrig`);
         }
 
-        produkte.push(
-          baueProdukt(quelle, {
-            score: typeof emp.synoraScore === 'number' ? emp.synoraScore : null,
-            reason: toList(emp.gruende, 1)[0] || '',
-            whyItFits: vorteilePruefung.behalten,
-            nachteile: nachteileFertig,
-            fuerWen: fuerWenGeprueft,
-            nichtFuer,
-            testurteil: kiaraAuswahl.testurteilFuerAnzeige(quelle.testurteil),
-            bewertetVonKi: true
-          })
-        );
+        const karte = baueProdukt(quelle, {
+          score: typeof emp.synoraScore === 'number' ? emp.synoraScore : null,
+          reason: toList(emp.gruende, 1)[0] || '',
+          whyItFits: vorteilePruefung.behalten,
+          nachteile: nachteileFertig,
+          fuerWen: fuerWenGeprueft,
+          nichtFuer,
+          testurteil: kiaraAuswahl.testurteilFuerAnzeige(quelle.testurteil),
+          bewertetVonKi: true
+        });
+        produkte.push(karte);
+        // Kurzfassung wie bisher ab Platz 4: ein Grund, ein Nachteil -
+        // die Preiswarnung bleibt immer vorne dabei.
+        kurzfassung.set(karte, {
+          whyItFits: vorteilePruefung.behalten.slice(0, 1),
+          nachteile: nachteileFertig.slice(0, preisWarnung ? 2 : 1)
+        });
       }
     }
 
@@ -1685,7 +1788,11 @@ const sendMessage = async (req, res) => {
       // Das erste SAUBERE Produkt nach vorn holen. Das Verdaechtige
       // nur nach hinten zu schieben reicht nicht - dann steht
       // womoeglich das naechste verdaechtige vorn.
-      const sauber = produkte.findIndex((p) => !verdaechtig.get(p.id));
+      // Kiara-Fix K3: zuerst ein sauberes Produkt MIT voller
+      // Begruendung - es wird ja die "Beste Wahl".
+      const voll = (p) => (p.whyItFits || []).length >= 2 && !!p.fuerWen && !!p.nichtFuer;
+      let sauber = produkte.findIndex((p) => !verdaechtig.get(p.id) && voll(p));
+      if (sauber === -1) sauber = produkte.findIndex((p) => !verdaechtig.get(p.id));
       if (sauber > 0) {
         const [hoch] = produkte.splice(sauber, 1);
         produkte.unshift(hoch);
@@ -1699,6 +1806,19 @@ const sendMessage = async (req, res) => {
     // Auf der FERTIGEN Reihenfolge: Platz 1 "Beste Wahl", Platz 2 und 3
     // nach Preis, ab Platz 4 kompakt.
     kiaraAuswahl.rollenSetzen(produkte);
+
+    // ---------- Kurzfassung ab Platz 4 (Kiara-Fix K3) ----------
+    // Erst jetzt, auf der fertigen Reihenfolge, wird gekuerzt. So
+    // behaelt jedes Produkt, das nach vorn gerueckt ist, seine volle
+    // Begruendung - und Platz 4 bis 7 sehen aus wie bisher.
+    for (const p of produkte) {
+      const kurz = kurzfassung.get(p);
+      if (!p.kompakt || !kurz) continue;
+      p.whyItFits = kurz.whyItFits;
+      p.nachteile = kurz.nachteile;
+      p.fuerWen = '';
+      p.nichtFuer = '';
+    }
 
     // ---------- Wurde erfuellt, was der Nutzer wollte? ----------
     // Der Fragenblock liefert klare Angaben: "Over-Ear", "wasserfest".
@@ -1802,6 +1922,7 @@ module.exports = {
   // Fuer die Tests von aussen erreichbar
   extrahiereBudget,
   sucheBegriff,
+  preisAusText,   // Kiara-Fix K2
   harteFilter,
   kandidatenWaehlen,
   istSchweiz,

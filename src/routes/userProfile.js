@@ -56,14 +56,16 @@ router.put('/profile', requireAuth, async (req, res, next) => {
 // ============================================
 router.get('/settings', requireAuth, async (req, res, next) => {
   try {
-    // TODO: echte Einstellungen aus der Datenbank - das sind noch Festwerte
+    // TODO: echte Einstellungen aus der Datenbank - das sind noch Festwerte.
+    // Kiara-Fix K5: das steht jetzt auch in der Antwort (festwerte).
     res.json({
       settings: {
         language: 'de',
         currency: 'CHF',
         country: 'CH',
         emailNotifications: true
-      }
+      },
+      festwerte: true
     });
   } catch (error) {
     next(error);
@@ -75,10 +77,15 @@ router.get('/settings', requireAuth, async (req, res, next) => {
 // ============================================
 router.put('/settings', requireAuth, async (req, res, next) => {
   try {
-    const { language, currency, country, emailNotifications } = req.body;
-    // TODO: wirklich speichern - aktuell geht nichts in die Datenbank
-    console.log('[settings] Speichern angefragt von', req.user.email);
-    res.json({ success: true, message: 'Einstellungen gespeichert' });
+    // Kiara-Fix K5: Hier stand "Einstellungen gespeichert", obwohl
+    // nichts gespeichert wurde. Ein Erfolg, der keiner ist, ist
+    // schlimmer als ein ehrliches "gibt es noch nicht". Das Frontend
+    // nutzt diese Route heute nicht.
+    res.status(501).json({
+      success: false,
+      error: 'Einstellungen speichern gibt es noch nicht.',
+      nochNichtVerfuegbar: true
+    });
   } catch (error) {
     next(error);
   }
@@ -96,7 +103,8 @@ router.get('/stats', requireAuth, async (req, res, next) => {
         totalClicks: 0,
         savedProducts: 0,
         memberSince: req.user.createdAt || null
-      }
+      },
+      festwerte: true   // Kiara-Fix K5: noch keine echten Zahlen
     });
   } catch (error) {
     next(error);

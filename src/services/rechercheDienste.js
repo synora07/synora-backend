@@ -34,6 +34,13 @@ function aktiv(land) {
   return !!(process.env.PERPLEXITY_API_KEY && process.env.SERPAPI_KEY);
 }
 
+// Kiara-Fix K3: jede Zusatz-Abfrage bucht ihren Stueckpreis bei der
+// Kostenbremse. Erst beim Aufruf geladen (keine Kreis-Abhaengigkeit),
+// und eine fehlgeschlagene Buchung stoppt nie die Suche.
+async function kostenBuchen(art) {
+  try { await require('./kostenbremse').einzelBuchen(art); } catch (_) { /* nur zaehlen */ }
+}
+
 async function recherche(anweisung, frage) {
   const schluessel = process.env.PERPLEXITY_API_KEY;
   if (!schluessel) throw new Error('PERPLEXITY_API_KEY fehlt');
@@ -54,6 +61,7 @@ async function recherche(anweisung, frage) {
     const status = e.response && e.response.status;
     throw new Error(`Perplexity ${status || 'ohne Antwort'}`);
   }
+  await kostenBuchen('perplexity');
   const d = antwort.data || {};
   const text = d.choices && d.choices[0] && d.choices[0].message ? d.choices[0].message.content : '';
   let quellen = [];
@@ -73,6 +81,7 @@ async function recherche(anweisung, frage) {
 async function suche(begriff) {
   const r = await serpApiService.searchProducts(begriff, { land: 'CH', anzahl: 10 });
   if (!r || !r.success) throw new Error((r && r.error) || 'SerpApi ohne Antwort');
+  await kostenBuchen('serp');
   return r;
 }
 

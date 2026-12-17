@@ -119,6 +119,16 @@ function ids(bewertung) {
   return (bewertung?.empfehlungen || []).map((e) => e.produkt_id).filter(Boolean);
 }
 
+// Kiara-Fix K3: wie ausfuehrlich ist eine Empfehlung begruendet?
+// Zaehlt Gruende (hoechstens 3), "fuer wen" und "nicht fuer".
+function begruendungsTiefe(e) {
+  if (!e) return 0;
+  const gruende = Array.isArray(e.gruende) ? e.gruende.filter((g) => typeof g === 'string' && g.trim()).length : 0;
+  return Math.min(gruende, 3)
+    + (typeof e.fuerWen === 'string' && e.fuerWen.trim() ? 1 : 0)
+    + (typeof e.nichtFuer === 'string' && e.nichtFuer.trim() ? 1 : 0);
+}
+
 /**
  * Was sagen die Modelle zusammen?
  *
@@ -189,6 +199,24 @@ function zusammenfuehren(a, b) {
     // Darum faellt sie hier weg. Der Controller setzt dann seinen
     // neutralen Satz ein, und der Hinweis unten erklaert, warum die
     // Reihenfolge so ist.
+    // ---------- Kiara-Fix K3: volle Begruendung fuer die neue Nr. 1 ----------
+    // Rueckt ein Produkt aus der hinteren Haelfte von A nach vorn,
+    // hat A dafuer oft nur eine Kurzfassung geschrieben. B hat es
+    // weiter vorn und meist ausfuehrlich begruendet. Dann nehmen wir
+    // die Begruendung von B - beide Modelle haben dieselben Daten
+    // gesehen, und die Faktenpruefung im Controller prueft jeden Satz.
+    const vonA = sortiert[0];
+    const vonB = (b.empfehlungen || []).find((e) => e && e.produkt_id === gemeinsam);
+    if (vonA && vonB && begruendungsTiefe(vonB) > begruendungsTiefe(vonA)) {
+      sortiert[0] = {
+        ...vonA,
+        gruende: vonB.gruende,
+        nachteile: vonB.nachteile,
+        fuerWen: vonB.fuerWen,
+        nichtFuer: vonB.nichtFuer
+      };
+    }
+
     bewertung = { ...a, empfehlungen: sortiert, zusammenfassung: '' };
   }
 

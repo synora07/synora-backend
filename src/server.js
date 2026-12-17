@@ -228,11 +228,15 @@ function ladeAlleRouten() {
   console.log('Routen:');
   ladeRoute('auth', '/api/auth', true);
   ladeRoute('chat', '/api/chat', true);
-  ladeRoute('productRoutes', '/api/products');
+  // Kiara-Fix K5: /api/products abgehaengt. Die Suche dort lieferte
+  // immer 0 Produkte (searchRealProducts gibt es nicht), und das
+  // Frontend nutzt die Route nicht. Die Datei bleibt liegen.
   ladeRoute('preferences', '/api/preferences');
   ladeRoute('analytics', '/api/analytics');
   ladeRoute('fehler', '/api/fehler');
-  ladeRoute('conversation', '/api/conversation');
+  // Kiara-Fix K5: /api/conversation abgehaengt. Platzhalter: lieferte
+  // fuer jede ID ein leeres Gespraech, "Loeschen" meldete Erfolg ohne
+  // zu loeschen. Der echte Verlauf laeuft ueber /api/chat/history.
   ladeRoute('userProfile', '/api/user');
   ladeRoute('go', '/api/go');
   ladeRoute('shops', '/api/shops');
@@ -307,6 +311,15 @@ function registriereFehlerbehandlung() {
   });
 
   app.use((err, req, res, next) => {
+    // Kiara-Fix K5: kaputtes JSON oder zu grosse Anfrage ist ein Fehler
+    // des Absenders, nicht des Servers - 400/413, und kein [FEHLER]
+    // im Log (der hat sonst jeden Bot-Versuch als Serverfehler gezeigt).
+    if (err && err.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'Anfrage ist kein gueltiges JSON' });
+    }
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Anfrage ist zu gross' });
+    }
     if (err && typeof err.message === 'string' && err.message.startsWith('CORS_BLOCKIERT:')) {
       const origin = err.message.split(':').slice(1).join(':');
       console.warn(`[CORS] blockiert: ${origin}`);
