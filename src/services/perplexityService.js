@@ -319,10 +319,23 @@ async function kostenBuchen(art) {
   try { await require('./kostenbremse').einzelBuchen(art); } catch (_) { /* nur zaehlen */ }
 }
 
+// Kiara-Fix K7: Takt - Perplexity erlaubt auf Tier 0 nur 1 Anfrage
+// pro Sekunde (siehe services/perplexityTakt.js).
+const takt = require('./perplexityTakt');
+
 async function anfrageSenden(koerper, sauber) {
   let letzterFehler = null;
 
   for (let versuch = 1; versuch <= VERSUCHE_MAX; versuch++) {
+    // Kiara-Fix K7: erst einen Startplatz im Takt holen. Waere die
+    // Wartezeit zu lang, wird die Anfrage ausgelassen - das Wissen ist
+    // eine Zugabe, die Suche laeuft ohne weiter.
+    if (!(await takt.warten())) {
+      const e = new Error('Perplexity-Takt voll - Anfrage ausgelassen');
+      e.versuche = versuch;
+      e.taktVoll = true;
+      throw e;
+    }
     try {
       const antwort = await axios.post(API_URL, koerper, {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${API_KEY}` },
@@ -340,6 +353,9 @@ async function anfrageSenden(koerper, sauber) {
       // ersten aufgegeben wurde - und eine Meldung, die nicht
       // stimmt, schickt dich bei der Fehlersuche in die Irre.
       e.versuche = versuch;
+
+      // Kiara-Fix K7: ein 429 bremst ALLE folgenden Anfragen kurz
+      if (status === 429) takt.bremsen(wartezeit(e.response && e.response.headers, versuch));
 
       if (!nochmal || versuch === VERSUCHE_MAX) throw e;
 

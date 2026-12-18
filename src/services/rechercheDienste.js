@@ -51,6 +51,10 @@ async function recherche(anweisung, frage) {
     max_tokens: 1500,
     web_search_options: { search_context_size: 'low' }
   };
+  // Kiara-Fix K7: gleicher Takt wie das Produktwissen - beide teilen
+  // sich das Perplexity-Konto (Tier 0: 1 Anfrage pro Sekunde).
+  const takt = require('./perplexityTakt');
+  if (!(await takt.warten())) throw new Error('Perplexity-Takt voll - Recherche ausgelassen');
   let antwort;
   try {
     antwort = await axios.post(PERPLEXITY_URL, koerper, {
@@ -59,6 +63,7 @@ async function recherche(anweisung, frage) {
     });
   } catch (e) {
     const status = e.response && e.response.status;
+    if (status === 429) takt.bremsen(2000);
     throw new Error(`Perplexity ${status || 'ohne Antwort'}`);
   }
   await kostenBuchen('perplexity');

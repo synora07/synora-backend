@@ -29,18 +29,31 @@ const preisAlarm = require('../services/preisAlarmService');
 const PushAbo = require('../models/PushAbo');
 
 // ============================================
+// WER IST PREMIUM? (Kiara-Fix K8)
+// ============================================
+// Vorher fragte das Anlegen "req.user.premium" - das ist die ROLLE
+// (premium/admin). Bezahlte Kunden bekommen aber die STUFE kiara_plus
+// (scripts/stufeSetzen.js). Folge: Ein zahlender Kiara-Plus-Kunde sah
+// in der Liste "premium: true", bekam beim Anlegen aber "Preisalarme
+// gibt es mit Premium." Jetzt gilt ueberall dieselbe Regel: Stufe
+// kiara_plus oder nora - oder die alte Rolle premium/admin.
+function istPremium(nutzer) {
+  return !!(nutzer && (nutzer.stufe === 'kiara_plus' || nutzer.stufe === 'nora' || nutzer.premium));
+}
+
+// ============================================
 // MEINE ALARME - GET /api/preisalarm
 // ============================================
 router.get('/', requireAuth, async (req, res) => {
   try {
-    const istPremium = !!(req.user && (req.user.stufe === 'kiara_plus' || req.user.stufe === 'nora'));
+    const premium = istPremium(req.user);
     const alarme = await preisAlarm.liste(req.user._id);
     res.json({
       alarme,
       anzahl: alarme.length,
-      maximum: preisAlarm.maxAlarme(istPremium),
+      maximum: preisAlarm.maxAlarme(premium),
       maximumPremium: preisAlarm.ALARME_PREMIUM,
-      premium: istPremium,
+      premium,
       taktTage: preisAlarm.TAKT_TAGE
     });
   } catch (e) {
@@ -68,7 +81,7 @@ router.post('/', requireAuth, async (req, res) => {
 
   const ergebnis = await preisAlarm.anlegen({
     nutzerId: req.user._id,
-    istPremium: !!req.user.premium,
+    istPremium: istPremium(req.user),   // Kiara-Fix K8: Stufe zaehlt, nicht nur die Rolle
     produkt,
     zielPreis,
     kanaele: Array.isArray(kanaele) && kanaele.length ? kanaele : ['email']

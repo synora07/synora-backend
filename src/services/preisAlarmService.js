@@ -146,7 +146,7 @@ async function anlegen({ nutzerId, istPremium = false, produkt, zielPreis = null
           ok: false,
           premiumNoetig: true,
           grund: grenze === 1
-            ? `Mit einem Gratis-Konto geht ein Preisalarm. Mit Premium sind es ${ALARME_PREMIUM}, für CHF 7 im Monat.`
+            ? `Mit einem Gratis-Konto geht ein Preisalarm. Mit Premium sind es ${ALARME_PREMIUM}, für CHF ${Number(process.env.PREMIUM_PREIS_MONAT || 20)} im Monat.`   // Kiara-Fix K8: Preis aus PREMIUM_PREIS_MONAT wie ueberall
             : `Mit einem Gratis-Konto gehen ${grenze} Preisalarme. Mit Premium sind es ${ALARME_PREMIUM}.`
         };
   }

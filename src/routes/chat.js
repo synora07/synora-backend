@@ -101,7 +101,9 @@ router.get('/guest-status', optionalAuth, async (req, res) => {
 
   const antwort = {
     isLoggedIn: !!req.istEingeloggt,
-    premium: !!(req.user && req.user.premium),
+    // Kiara-Fix K8: wie suchLimit - die Stufe kiara_plus/nora zaehlt
+    // (vorher nur die Rolle, ein zahlender Kunde stand hier auf false)
+    premium: !!(req.user && (req.user.stufe === 'kiara_plus' || req.user.stufe === 'nora' || req.user.premium)),
     typ: stand.typ,
     limit: stand.limit,
     verbleibend: stand.verbleibend
@@ -112,7 +114,7 @@ router.get('/guest-status', optionalAuth, async (req, res) => {
     antwort.message =
       stand.typ === 'premium'
         ? `Du hast ${suchLimit.STUFEN.premium.grenze} Suchen im Monat.`
-        : `Du hast ${suchLimit.STUFEN.konto.grenze} Suchen im Monat. Mit Premium sind es ${suchLimit.STUFEN.premium.grenze}, für CHF 7.`;
+        : `Du hast ${suchLimit.STUFEN.konto.grenze} Suchen im Monat. Mit Premium sind es ${suchLimit.STUFEN.premium.grenze}, für CHF ${Number(process.env.PREMIUM_PREIS_MONAT || 20)}.`;   // Kiara-Fix K8: vorher fest "CHF 7"
   } else if (suchLimit.STUFEN.gast.grenze === 0) {
     // Das Frontend kann daran erkennen, dass es direkt die
     // Registrierung zeigen soll statt eines Suchfeldes.
